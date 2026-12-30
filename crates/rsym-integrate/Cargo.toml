@@ -2,14 +2,17 @@
 name = "rsym-integrate"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Symbolic and discontinuity-safe definite integration (Hermite, LRT, Risch, heurisch) for rsym"
 
 [dependencies]
 dashu-int.workspace = true
 dashu-ratio.workspace = true
-rsym-calculus = { path = "../rsym-calculus" }
-rsym-core = { path = "../rsym-core" }
-rsym-matrices = { path = "../rsym-matrices" }
-rsym-polys = { path = "../rsym-polys" }
-rsym-simplify = { path = "../rsym-simplify" }
-rsym-solvers = { path = "../rsym-solvers" }
+rsym-calculus = { version = "0.1.0", path = "../rsym-calculus" }
+rsym-core = { version = "0.1.0", path = "../rsym-core" }
+rsym-matrices = { version = "0.1.0", path = "../rsym-matrices" }
+rsym-polys = { version = "0.1.0", path = "../rsym-polys" }
+rsym-simplify = { version = "0.1.0", path = "../rsym-simplify" }
+rsym-solvers = { version = "0.1.0", path = "../rsym-solvers" }
 rustc-hash.workspace = true

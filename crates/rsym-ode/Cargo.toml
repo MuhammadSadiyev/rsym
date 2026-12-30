@@ -2,14 +2,17 @@
 name = "rsym-ode"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ordinary differential equation solver (dsolve, ICS/BVP, checkodesol) for rsym"
 
 [dependencies]
 dashu-int.workspace = true
 dashu-ratio.workspace = true
-rsym-core = { path = "../rsym-core" }
-rsym-integrate = { path = "../rsym-integrate" }
-rsym-matrices = { path = "../rsym-matrices" }
-rsym-polys = { path = "../rsym-polys" }
-rsym-simplify = { path = "../rsym-simplify" }
-rsym-solvers = { path = "../rsym-solvers" }
+rsym-core = { version = "0.1.0", path = "../rsym-core" }
+rsym-integrate = { version = "0.1.0", path = "../rsym-integrate" }
+rsym-matrices = { version = "0.1.0", path = "../rsym-matrices" }
+rsym-polys = { version = "0.1.0", path = "../rsym-polys" }
+rsym-simplify = { version = "0.1.0", path = "../rsym-simplify" }
+rsym-solvers = { version = "0.1.0", path = "../rsym-solvers" }
 rustc-hash.workspace = true

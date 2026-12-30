@@ -481,11 +481,16 @@ pub fn expr_cancel(arena: &mut Arena, expr: ExprId) -> Result<ExprId, PolyError>
     }
 
     // Clear rational denominators across `pn_qq / pd_qq = (pn * dd) / (pd * dn)`.
+    let max_terms = crate::bridge::arena_max_terms(arena);
     let num_zz = pn_qq.num.scale_ibig(&IBig::from(pd_qq.den));
     let den_zz = pd_qq.num.scale_ibig(&IBig::from(pn_qq.den));
     let g = num_zz.gcd(&den_zz);
-    let mut num_c = num_zz.try_div_exact(&g)?.expect("gcd divides num");
-    let mut den_c = den_zz.try_div_exact(&g)?.expect("gcd divides den");
+    let mut num_c = num_zz
+        .try_div_exact_checked(&g, max_terms)?
+        .expect("gcd divides num");
+    let mut den_c = den_zz
+        .try_div_exact_checked(&g, max_terms)?
+        .expect("gcd divides den");
 
     // Ensure positive LC on denominator (matches SymPy `cancel((x+1)/(-x^2+1)) = -1/(x-1)`).
     if den_c.lc_ibig() < IBig::ZERO {

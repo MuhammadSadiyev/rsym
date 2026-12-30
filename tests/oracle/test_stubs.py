@@ -31,6 +31,7 @@ _STUB_TYPE_ALIASES = {
     "MonomialOrderName",
     "LimitDir",
     "PowCombineName",
+    "_Eq",
 }
 
 

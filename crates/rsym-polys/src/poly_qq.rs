@@ -147,40 +147,92 @@ impl PolyQQ {
         Self { num, den }.normalize()
     }
 
+    pub fn add_checked(&self, other: &Self, max_terms: Option<usize>) -> Result<Self, PolyError> {
+        if self.is_zero() {
+            return Ok(other.clone());
+        }
+        if other.is_zero() {
+            return Ok(self.clone());
+        }
+        if self.den == other.den {
+            return Ok(Self {
+                num: self.num.add_checked(&other.num, max_terms)?,
+                den: self.den.clone(),
+            }
+            .normalize());
+        }
+        let g = gcd_ubig(self.den.clone(), other.den.clone());
+        let s1 = IBig::from(&other.den / &g);
+        let s2 = IBig::from(&self.den / &g);
+        let num = self
+            .num
+            .scale_ibig(&s1)
+            .add_checked(&other.num.scale_ibig(&s2), max_terms)?;
+        let den = (&self.den / &g) * &other.den;
+        Ok(Self { num, den }.normalize())
+    }
+
     pub fn sub(&self, other: &Self) -> Self {
         self.add(&other.neg())
     }
 
     /// Multiplies via `PolyZZ::mul` under common denominator, then reduces content.
     pub fn mul(&self, other: &Self) -> Self {
+        self.mul_checked(other, None)
+            .expect("unbounded mul cannot exceed budget")
+    }
+
+    pub fn mul_checked(&self, other: &Self, max_terms: Option<usize>) -> Result<Self, PolyError> {
         if self.is_zero() || other.is_zero() {
-            return Self::zero(self.nvars(), self.order());
+            return Ok(Self::zero(self.nvars(), self.order()));
         }
-        let num = self.num.mul(&other.num);
+        let num = self.num.mul_checked(&other.num, max_terms)?;
         let den = &self.den * &other.den;
-        Self { num, den }.normalize()
+        Ok(Self { num, den }.normalize())
     }
 
     pub fn pow(&self, exp: u32) -> Self {
+        self.pow_checked(exp, None)
+            .expect("unbounded pow cannot exceed budget")
+    }
+
+    pub fn pow_checked(&self, exp: u32, max_terms: Option<usize>) -> Result<Self, PolyError> {
         if exp == 0 {
-            return Self::one(self.nvars(), self.order());
+            return Ok(Self::one(self.nvars(), self.order()));
         }
         if exp == 1 || self.is_zero() {
-            return self.clone();
+            return Ok(self.clone());
         }
-        let num = self.num.pow(exp);
+        let num = self.num.pow_checked(exp, max_terms)?;
         let den = ubig_pow_u32(self.den.clone(), exp);
-        Self { num, den }.normalize()
+        Ok(Self { num, den }.normalize())
     }
 
     /// Exact multivariate division over the field $\mathbb{Q}$.
     pub fn div_rem(&self, divisor: &Self) -> Result<(Self, Self), PolyError> {
-        self.div_impl(divisor, false)
+        self.div_impl(divisor, false, None)
+            .map(|opt| opt.expect("div_rem always succeeds for non-zero divisor"))
+    }
+
+    pub fn div_rem_checked(
+        &self,
+        divisor: &Self,
+        max_terms: Option<usize>,
+    ) -> Result<(Self, Self), PolyError> {
+        self.div_impl(divisor, false, max_terms)
             .map(|opt| opt.expect("div_rem always succeeds for non-zero divisor"))
     }
 
     /// Fail-fast exact division over $\mathbb{Q}$.
     pub fn try_div_exact(&self, divisor: &Self) -> Result<Option<Self>, PolyError> {
+        self.try_div_exact_checked(divisor, None)
+    }
+
+    pub fn try_div_exact_checked(
+        &self,
+        divisor: &Self,
+        max_terms: Option<usize>,
+    ) -> Result<Option<Self>, PolyError> {
         if divisor.is_zero() {
             return Err(PolyError::DivisionByZero);
         }
@@ -189,14 +241,20 @@ impl PolyQQ {
         }
         // Fast path: if `divisor.num` divides `self.num` exactly in `PolyZZ`,
         // reuse the packed `i64` Monagan–Pearce heap division directly!
-        if let Some(q_zz) = self.num.try_div_exact(&divisor.num)? {
+        if let Some(q_zz) = self.num.try_div_exact_checked(&divisor.num, max_terms)? {
             let num = q_zz.scale_ibig(&IBig::from(divisor.den.clone()));
             return Ok(Some(Self::from_parts(num, self.den.clone())?));
         }
-        Ok(self.div_impl(divisor, true)?.map(|(q, _)| q))
+        Ok(self.div_impl(divisor, true, max_terms)?.map(|(q, _)| q))
     }
 
-    fn div_impl(&self, divisor: &Self, exact_only: bool) -> Result<Option<(Self, Self)>, PolyError> {
+    fn div_impl(
+        &self,
+        divisor: &Self,
+        exact_only: bool,
+        max_terms: Option<usize>,
+    ) -> Result<Option<(Self, Self)>, PolyError> {
+        let limit = max_terms.unwrap_or(usize::MAX);
         if divisor.is_zero() {
             return Err(PolyError::DivisionByZero);
         }
@@ -240,6 +298,7 @@ impl PolyQQ {
                     gm,
                     &g_c,
                     exact_only,
+                    limit,
                     crate::monomial::div_exact_u64_8,
                     |a, b| {
                         let s = a + b;
@@ -256,6 +315,7 @@ impl PolyQQ {
                     gm,
                     &g_c,
                     exact_only,
+                    limit,
                     crate::monomial::div_exact_u64_16,
                     |a, b| {
                         let s = a + b;
@@ -272,6 +332,7 @@ impl PolyQQ {
                     gm,
                     &g_c,
                     exact_only,
+                    limit,
                     crate::monomial::div_exact_u128_8,
                     |a, b| {
                         let s = a + b;
@@ -288,6 +349,7 @@ impl PolyQQ {
                     gm,
                     &g_c,
                     exact_only,
+                    limit,
                     crate::monomial::div_exact_u128_16,
                     |a, b| {
                         let s = a + b;
@@ -303,6 +365,7 @@ impl PolyQQ {
         let (q_m, q_c, r_m, r_c) = match packed_res {
             QqDivOutcome::Exact(v) => v,
             QqDivOutcome::NotDivisible => return Ok(None),
+            QqDivOutcome::BudgetExceeded(lim) => return Err(PolyError::BudgetExceeded { limit: lim }),
             QqDivOutcome::Overflow => {
                 let ff = self.num.monoms.convert_to(crate::monomial::PackingKind::Flat, nvars, order);
                 let gf = divisor.num.monoms.convert_to(crate::monomial::PackingKind::Flat, nvars, order);
@@ -311,14 +374,18 @@ impl PolyQQ {
                 else {
                     unreachable!()
                 };
-                match heap_div_qq_flat(fd, &f_c, gd, &g_c, nvars, order, exact_only) {
-                    Some((qd, qc, rd, rc)) => (
+                match heap_div_qq_flat(fd, &f_c, gd, &g_c, nvars, order, exact_only, limit) {
+                    QqDivOutcome::Exact((qd, qc, rd, rc)) => (
                         MonomialStorage::Flat { stride: nvars, data: qd },
                         qc,
                         MonomialStorage::Flat { stride: nvars, data: rd },
                         rc,
                     ),
-                    None => return Ok(None),
+                    QqDivOutcome::NotDivisible => return Ok(None),
+                    QqDivOutcome::BudgetExceeded(lim) => {
+                        return Err(PolyError::BudgetExceeded { limit: lim });
+                    }
+                    QqDivOutcome::Overflow => unreachable!("flat QQ div cannot overflow"),
                 }
             }
         };
@@ -334,6 +401,7 @@ enum QqDivOutcome<T> {
     Exact(T),
     NotDivisible,
     Overflow,
+    BudgetExceeded(usize),
 }
 
 impl<T> QqDivOutcome<T> {
@@ -342,6 +410,7 @@ impl<T> QqDivOutcome<T> {
             QqDivOutcome::Exact(t) => QqDivOutcome::Exact(f(t)),
             QqDivOutcome::NotDivisible => QqDivOutcome::NotDivisible,
             QqDivOutcome::Overflow => QqDivOutcome::Overflow,
+            QqDivOutcome::BudgetExceeded(l) => QqDivOutcome::BudgetExceeded(l),
         }
     }
 }
@@ -394,6 +463,7 @@ fn heap_div_qq_packed<K: Copy + Eq>(
     g_m: &[K],
     g_c: &[RBig],
     exact_only: bool,
+    limit: usize,
     div_key: impl Fn(K, K) -> Option<K>,
     add_checked: impl Fn(K, K) -> Option<K>,
     cmp: impl Fn(K, K) -> std::cmp::Ordering,
@@ -480,6 +550,9 @@ fn heap_div_qq_packed<K: Copy + Eq>(
         }
 
         if let Some(q_new_m) = div_key(cur_m, g_lt) {
+            if q_c.len().saturating_add(r_c.len()) >= limit {
+                return QqDivOutcome::BudgetExceeded(limit);
+            }
             let k = q_m.len();
             q_m.push(q_new_m);
             q_c.push(&acc / g_lc);
@@ -498,6 +571,9 @@ fn heap_div_qq_packed<K: Copy + Eq>(
         } else {
             if exact_only {
                 return QqDivOutcome::NotDivisible;
+            }
+            if q_c.len().saturating_add(r_c.len()) >= limit {
+                return QqDivOutcome::BudgetExceeded(limit);
             }
             r_m.push(cur_m);
             r_c.push(acc);
@@ -548,7 +624,7 @@ fn sift_up_qq_flat(heap: &mut [QqFlatHeapItem], mut i: usize, order: MonomialOrd
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn heap_div_qq_flat(
     f_d: &[u32],
     f_c: &[RBig],
@@ -557,7 +633,8 @@ fn heap_div_qq_flat(
     nvars: usize,
     order: MonomialOrder,
     exact_only: bool,
-) -> Option<(Vec<u32>, Vec<RBig>, Vec<u32>, Vec<RBig>)> {
+    limit: usize,
+) -> QqDivOutcome<(Vec<u32>, Vec<RBig>, Vec<u32>, Vec<RBig>)> {
     let nf = f_c.len();
     let ng = g_c.len();
     let g_lt = &g_d[..nvars];
@@ -626,6 +703,9 @@ fn heap_div_qq_flat(
         }
 
         if cur_m.iter().zip(g_lt.iter()).all(|(a, b)| a >= b) {
+            if q_c.len().saturating_add(r_c.len()) >= limit {
+                return QqDivOutcome::BudgetExceeded(limit);
+            }
             let q_new_m: Vec<u32> = cur_m.iter().zip(g_lt.iter()).map(|(a, b)| a - b).collect();
             let k = q_c.len();
             q_d.extend_from_slice(&q_new_m);
@@ -643,14 +723,17 @@ fn heap_div_qq_flat(
             }
         } else {
             if exact_only {
-                return None;
+                return QqDivOutcome::NotDivisible;
+            }
+            if q_c.len().saturating_add(r_c.len()) >= limit {
+                return QqDivOutcome::BudgetExceeded(limit);
             }
             r_d.extend_from_slice(&cur_m);
             r_c.push(acc);
         }
     }
 
-    Some((q_d, q_c, r_d, r_c))
+    QqDivOutcome::Exact((q_d, q_c, r_d, r_c))
 }
 
 fn poly_qq_from_packed_r(

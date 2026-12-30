@@ -95,14 +95,18 @@ def run_adversarial_rsym(name: str, payload: str) -> tuple[bool, float, str]:
     try:
         if name == "groebner_cyclic6":
             v = [ctx.symbol(f"x{i}") for i in range(6)]
+            z = ctx.int(0)
             c6 = [
-                sum(v),
-                sum(v[i] * v[(i + 1) % 6] for i in range(6)),
-                sum(v[i] * v[(i + 1) % 6] * v[(i + 2) % 6] for i in range(6)),
-                sum(v[i] * v[(i + 1) % 6] * v[(i + 2) % 6] * v[(i + 3) % 6] for i in range(6)),
+                sum(v, z),
+                sum((v[i] * v[(i + 1) % 6] for i in range(6)), z),
+                sum((v[i] * v[(i + 1) % 6] * v[(i + 2) % 6] for i in range(6)), z),
+                sum((v[i] * v[(i + 1) % 6] * v[(i + 2) % 6] * v[(i + 3) % 6] for i in range(6)), z),
                 sum(
-                    v[i] * v[(i + 1) % 6] * v[(i + 2) % 6] * v[(i + 3) % 6] * v[(i + 4) % 6]
-                    for i in range(6)
+                    (
+                        v[i] * v[(i + 1) % 6] * v[(i + 2) % 6] * v[(i + 3) % 6] * v[(i + 4) % 6]
+                        for i in range(6)
+                    ),
+                    z,
                 ),
                 v[0] * v[1] * v[2] * v[3] * v[4] * v[5] - 1,
             ]

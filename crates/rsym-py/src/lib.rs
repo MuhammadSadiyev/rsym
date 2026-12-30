@@ -597,6 +597,7 @@ impl Context {
         })
     }
 
+    #[allow(clippy::wrong_self_convention)]
     pub(crate) fn from_sympy(&self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Expr> {
         let sp = SymPySingletons::load(py)?;
         let mut ir = Vec::new();
@@ -975,7 +976,7 @@ impl Context {
             if gen_ids.is_empty() {
                 let mut has_nonzero = false;
                 for &id in &ids {
-                    let pq = rsym_polys::expr_to_poly_qq(&mut guard.arena, id, &[], ord)
+                    let pq = rsym_polys::expr_to_poly_qq(&guard.arena, id, &[], ord)
                         .map_err(map_poly_err)?;
                     if !pq.is_zero() {
                         has_nonzero = true;
@@ -1009,7 +1010,7 @@ impl Context {
             let mut qq_polys = Vec::with_capacity(ids.len());
             for &id in &ids {
                 qq_polys.push(
-                    rsym_polys::expr_to_poly_qq(&mut guard.arena, id, &gen_ids, ord)
+                    rsym_polys::expr_to_poly_qq(&guard.arena, id, &gen_ids, ord)
                         .map_err(map_poly_err)?,
                 );
             }
@@ -1086,12 +1087,12 @@ impl Context {
             } else {
                 gen_slots.iter().map(|&s| guard.get_root(s)).collect()
             };
-            let pf = rsym_polys::expr_to_poly_qq(&mut guard.arena, fid, &gen_ids, ord)
+            let pf = rsym_polys::expr_to_poly_qq(&guard.arena, fid, &gen_ids, ord)
                 .map_err(map_poly_err)?;
             let mut pd = Vec::with_capacity(dids.len());
             for &did in &dids {
                 pd.push(
-                    rsym_polys::expr_to_poly_qq(&mut guard.arena, did, &gen_ids, ord)
+                    rsym_polys::expr_to_poly_qq(&guard.arena, did, &gen_ids, ord)
                         .map_err(map_poly_err)?,
                 );
             }

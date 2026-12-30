@@ -198,3 +198,15 @@ def test_fuzz_expand_comm(t1, t2, exp):
     re = (r1 * r2 + r1**exp).expand()
     se = sympy.expand(s1 * s2 + s1**exp)
     verify_against_sympy(re, se, allow_numeric_spotcheck=False)
+
+
+def test_dos_expand_max_terms_budget_fast():
+    import time
+
+    ctx = rsym.Context(max_nodes=50_000)
+    e = ctx.parse("(x + y + z + w + 1)**100")
+    t0 = time.perf_counter()
+    with pytest.raises(MemoryError):
+        e.expand()
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert dt_ms < 50.0, f"DoS expand took {dt_ms:.2f} ms (must be < 50 ms)"

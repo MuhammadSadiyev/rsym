@@ -291,6 +291,11 @@ fn insert_nc_term(
         return Ok(());
     }
     let idx = out.terms.len();
+    if let Some(limit) = crate::bridge::arena_max_terms(arena)
+        && idx >= limit
+    {
+        return Err(ArenaError::NodeBudgetExceeded { limit });
+    }
     let start = out.letters.len() as u32;
     let len = word.len() as u32;
     out.letters.extend_from_slice(word);

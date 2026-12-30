@@ -2,10 +2,13 @@
 name = "rsym-simplify"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fu trigsimp, assumption-safe algebraic simplifiers, radsimp, collect, and cost-guided simplify for rsym"
 
 [dependencies]
 dashu-int.workspace = true
 dashu-ratio.workspace = true
-rsym-core = { path = "../rsym-core" }
-rsym-polys = { path = "../rsym-polys" }
+rsym-core = { version = "0.1.0", path = "../rsym-core" }
+rsym-polys = { version = "0.1.0", path = "../rsym-polys" }
 rustc-hash.workspace = true

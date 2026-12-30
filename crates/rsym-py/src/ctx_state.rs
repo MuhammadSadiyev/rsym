@@ -751,6 +751,7 @@ pub(crate) fn find_ctx_for_integral(expr: &Bound<'_, PyAny>, limits: &Bound<'_, 
     default_context()
 }
 
+#[allow(clippy::type_complexity)]
 pub(crate) fn extract_integral_limits(
     ctx: &Arc<SharedContext>,
     limits: &Bound<'_, PyTuple>,

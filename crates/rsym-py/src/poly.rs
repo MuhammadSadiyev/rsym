@@ -134,9 +134,17 @@ impl Poly {
 
     fn __add__(&self, other: &Poly) -> PyResult<Poly> {
         self.check_compat(other)?;
+        let max_terms = {
+            let g = self.ctx.lock_state();
+            rsym_polys::arena_max_terms(&g.arena)
+        };
         let inner = match (&self.inner, &other.inner) {
-            (PolyInner::ZZ(a), PolyInner::ZZ(b)) => PolyInner::ZZ(a.add(b)),
-            (PolyInner::QQ(a), PolyInner::QQ(b)) => PolyInner::QQ(a.add(b)),
+            (PolyInner::ZZ(a), PolyInner::ZZ(b)) => {
+                PolyInner::ZZ(a.add_checked(b, max_terms).map_err(map_poly_err)?)
+            }
+            (PolyInner::QQ(a), PolyInner::QQ(b)) => {
+                PolyInner::QQ(a.add_checked(b, max_terms).map_err(map_poly_err)?)
+            }
             _ => unreachable!(),
         };
         Ok(Poly {
@@ -148,9 +156,17 @@ impl Poly {
 
     fn __sub__(&self, other: &Poly) -> PyResult<Poly> {
         self.check_compat(other)?;
+        let max_terms = {
+            let g = self.ctx.lock_state();
+            rsym_polys::arena_max_terms(&g.arena)
+        };
         let inner = match (&self.inner, &other.inner) {
-            (PolyInner::ZZ(a), PolyInner::ZZ(b)) => PolyInner::ZZ(a.sub(b)),
-            (PolyInner::QQ(a), PolyInner::QQ(b)) => PolyInner::QQ(a.sub(b)),
+            (PolyInner::ZZ(a), PolyInner::ZZ(b)) => {
+                PolyInner::ZZ(a.sub_checked(b, max_terms).map_err(map_poly_err)?)
+            }
+            (PolyInner::QQ(a), PolyInner::QQ(b)) => {
+                PolyInner::QQ(a.add_checked(&b.neg(), max_terms).map_err(map_poly_err)?)
+            }
             _ => unreachable!(),
         };
         Ok(Poly {
@@ -162,9 +178,17 @@ impl Poly {
 
     fn __mul__(&self, other: &Poly) -> PyResult<Poly> {
         self.check_compat(other)?;
+        let max_terms = {
+            let g = self.ctx.lock_state();
+            rsym_polys::arena_max_terms(&g.arena)
+        };
         let inner = match (&self.inner, &other.inner) {
-            (PolyInner::ZZ(a), PolyInner::ZZ(b)) => PolyInner::ZZ(a.mul(b)),
-            (PolyInner::QQ(a), PolyInner::QQ(b)) => PolyInner::QQ(a.mul(b)),
+            (PolyInner::ZZ(a), PolyInner::ZZ(b)) => {
+                PolyInner::ZZ(a.mul_checked(b, max_terms).map_err(map_poly_err)?)
+            }
+            (PolyInner::QQ(a), PolyInner::QQ(b)) => {
+                PolyInner::QQ(a.mul_checked(b, max_terms).map_err(map_poly_err)?)
+            }
             _ => unreachable!(),
         };
         Ok(Poly {
@@ -178,9 +202,13 @@ impl Poly {
         if modulo.is_some() {
             return Err(PyTypeError::new_err("3-arg pow() not supported for Poly"));
         }
+        let max_terms = {
+            let g = self.ctx.lock_state();
+            rsym_polys::arena_max_terms(&g.arena)
+        };
         let inner = match &self.inner {
-            PolyInner::ZZ(a) => PolyInner::ZZ(a.pow(exp)),
-            PolyInner::QQ(a) => PolyInner::QQ(a.pow(exp)),
+            PolyInner::ZZ(a) => PolyInner::ZZ(a.pow_checked(exp, max_terms).map_err(map_poly_err)?),
+            PolyInner::QQ(a) => PolyInner::QQ(a.pow_checked(exp, max_terms).map_err(map_poly_err)?),
         };
         Ok(Poly {
             ctx: Arc::clone(&self.ctx),
@@ -191,13 +219,17 @@ impl Poly {
 
     fn div_rem(&self, divisor: &Poly) -> PyResult<(Poly, Poly)> {
         self.check_compat(divisor)?;
+        let max_terms = {
+            let g = self.ctx.lock_state();
+            rsym_polys::arena_max_terms(&g.arena)
+        };
         let (q, r) = match (&self.inner, &divisor.inner) {
             (PolyInner::ZZ(a), PolyInner::ZZ(b)) => {
-                let (q, r) = a.div_rem(b).map_err(map_poly_err)?;
+                let (q, r) = a.div_rem_checked(b, max_terms).map_err(map_poly_err)?;
                 (PolyInner::ZZ(q), PolyInner::ZZ(r))
             }
             (PolyInner::QQ(a), PolyInner::QQ(b)) => {
-                let (q, r) = a.div_rem(b).map_err(map_poly_err)?;
+                let (q, r) = a.div_rem_checked(b, max_terms).map_err(map_poly_err)?;
                 (PolyInner::QQ(q), PolyInner::QQ(r))
             }
             _ => unreachable!(),
@@ -218,13 +250,17 @@ impl Poly {
 
     fn try_div_exact(&self, divisor: &Poly) -> PyResult<Option<Poly>> {
         self.check_compat(divisor)?;
+        let max_terms = {
+            let g = self.ctx.lock_state();
+            rsym_polys::arena_max_terms(&g.arena)
+        };
         let res = match (&self.inner, &divisor.inner) {
             (PolyInner::ZZ(a), PolyInner::ZZ(b)) => a
-                .try_div_exact(b)
+                .try_div_exact_checked(b, max_terms)
                 .map_err(map_poly_err)?
                 .map(PolyInner::ZZ),
             (PolyInner::QQ(a), PolyInner::QQ(b)) => a
-                .try_div_exact(b)
+                .try_div_exact_checked(b, max_terms)
                 .map_err(map_poly_err)?
                 .map(PolyInner::QQ),
             _ => unreachable!(),

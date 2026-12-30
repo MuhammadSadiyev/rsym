@@ -391,21 +391,37 @@ impl PolyZZ {
     }
 
     pub fn add(&self, other: &Self) -> Self {
-        self.add_sub(other, false)
+        self.add_sub_checked(other, false, None)
+            .expect("unbounded add cannot exceed budget")
+    }
+
+    pub fn add_checked(&self, other: &Self, max_terms: Option<usize>) -> Result<Self, PolyError> {
+        self.add_sub_checked(other, false, max_terms)
     }
 
     pub fn sub(&self, other: &Self) -> Self {
-        self.add_sub(other, true)
+        self.add_sub_checked(other, true, None)
+            .expect("unbounded sub cannot exceed budget")
     }
 
-    fn add_sub(&self, other: &Self, is_sub: bool) -> Self {
+    pub fn sub_checked(&self, other: &Self, max_terms: Option<usize>) -> Result<Self, PolyError> {
+        self.add_sub_checked(other, true, max_terms)
+    }
+
+    fn add_sub_checked(
+        &self,
+        other: &Self,
+        is_sub: bool,
+        max_terms: Option<usize>,
+    ) -> Result<Self, PolyError> {
         debug_assert_eq!(self.nvars, other.nvars);
         debug_assert_eq!(self.order, other.order);
+        let limit = max_terms.unwrap_or(usize::MAX);
         if self.is_zero() {
-            return if is_sub { other.neg() } else { other.clone() };
+            return Ok(if is_sub { other.neg() } else { other.clone() });
         }
         if other.is_zero() {
-            return self.clone();
+            return Ok(self.clone());
         }
         let max_d = self
             .monoms
@@ -466,6 +482,9 @@ impl PolyZZ {
                             break;
                         };
                         if sum != 0 {
+                            if out_c.len() >= limit {
+                                return Err(PolyError::BudgetExceeded { limit });
+                            }
                             push_monom_from(&mut out_m, &am, i, self.nvars);
                             out_c.push(sum);
                         }
@@ -476,6 +495,9 @@ impl PolyZZ {
             }
             if !overflow {
                 while i < na {
+                    if out_c.len() >= limit {
+                        return Err(PolyError::BudgetExceeded { limit });
+                    }
                     push_monom_from(&mut out_m, &am, i, self.nvars);
                     out_c.push(ac[i]);
                     i += 1;
@@ -486,18 +508,21 @@ impl PolyZZ {
                         overflow = true;
                         break;
                     };
+                    if out_c.len() >= limit {
+                        return Err(PolyError::BudgetExceeded { limit });
+                    }
                     push_monom_from(&mut out_m, &bm, j, self.nvars);
                     out_c.push(c);
                     j += 1;
                 }
             }
             if !overflow {
-                return Self {
+                return Ok(Self {
                     nvars: self.nvars,
                     order: self.order,
                     monoms: out_m,
                     coeffs: CoeffStorageZZ::Small(out_c),
-                };
+                });
             }
         }
 
@@ -505,16 +530,22 @@ impl PolyZZ {
         let ac = self.coeffs.to_big_vec();
         let bc = other.coeffs.to_big_vec();
         let mut out_m = MonomialStorage::empty(kind, self.nvars);
-        let mut out_c: Vec<IBig> = Vec::with_capacity(na + nb);
+        let mut out_c: Vec<IBig> = Vec::with_capacity((na + nb).min(limit));
         let (mut i, mut j) = (0usize, 0usize);
         while i < na && j < nb {
             match cmp_storage(&am, i, &bm, j, self.nvars, self.order) {
                 Ordering::Greater => {
+                    if out_c.len() >= limit {
+                        return Err(PolyError::BudgetExceeded { limit });
+                    }
                     push_monom_from(&mut out_m, &am, i, self.nvars);
                     out_c.push(ac[i].clone());
                     i += 1;
                 }
                 Ordering::Less => {
+                    if out_c.len() >= limit {
+                        return Err(PolyError::BudgetExceeded { limit });
+                    }
                     push_monom_from(&mut out_m, &bm, j, self.nvars);
                     out_c.push(if is_sub { -bc[j].clone() } else { bc[j].clone() });
                     j += 1;
@@ -522,6 +553,9 @@ impl PolyZZ {
                 Ordering::Equal => {
                     let sum = if is_sub { &ac[i] - &bc[j] } else { &ac[i] + &bc[j] };
                     if sum != IBig::ZERO {
+                        if out_c.len() >= limit {
+                            return Err(PolyError::BudgetExceeded { limit });
+                        }
                         push_monom_from(&mut out_m, &am, i, self.nvars);
                         out_c.push(sum);
                     }
@@ -531,28 +565,39 @@ impl PolyZZ {
             }
         }
         while i < na {
+            if out_c.len() >= limit {
+                return Err(PolyError::BudgetExceeded { limit });
+            }
             push_monom_from(&mut out_m, &am, i, self.nvars);
             out_c.push(ac[i].clone());
             i += 1;
         }
         while j < nb {
+            if out_c.len() >= limit {
+                return Err(PolyError::BudgetExceeded { limit });
+            }
             push_monom_from(&mut out_m, &bm, j, self.nvars);
             out_c.push(if is_sub { -bc[j].clone() } else { bc[j].clone() });
             j += 1;
         }
-        Self {
+        Ok(Self {
             nvars: self.nvars,
             order: self.order,
             monoms: out_m,
             coeffs: CoeffStorageZZ::Big(out_c),
-        }
+        })
     }
 
     pub fn mul(&self, other: &Self) -> Self {
+        self.mul_checked(other, None)
+            .expect("unbounded mul cannot exceed budget")
+    }
+
+    pub fn mul_checked(&self, other: &Self, max_terms: Option<usize>) -> Result<Self, PolyError> {
         debug_assert_eq!(self.nvars, other.nvars);
         debug_assert_eq!(self.order, other.order);
         if self.is_zero() || other.is_zero() {
-            return Self::zero(self.nvars, self.order);
+            return Ok(Self::zero(self.nvars, self.order));
         }
         let deg_a = self.monoms.max_total_deg(self.nvars, self.order);
         let deg_b = other.monoms.max_total_deg(self.nvars, self.order);
@@ -564,10 +609,16 @@ impl PolyZZ {
             self.monoms.kind(),
             other.monoms.kind(),
         );
-        self.mul_with_packing(other, kind)
+        self.mul_with_packing_checked(other, kind, max_terms)
     }
 
-    fn mul_with_packing(&self, other: &Self, kind: PackingKind) -> Self {
+    fn mul_with_packing_checked(
+        &self,
+        other: &Self,
+        kind: PackingKind,
+        max_terms: Option<usize>,
+    ) -> Result<Self, PolyError> {
+        let limit = max_terms.unwrap_or(usize::MAX);
         let am = if self.monoms.kind() == kind {
             std::borrow::Cow::Borrowed(&self.monoms)
         } else {
@@ -588,46 +639,57 @@ impl PolyZZ {
 
         match (a_c, b_c) {
             (CoeffStorageZZ::Small(ac), CoeffStorageZZ::Small(bc)) => {
-                if let Some((out_m, out_c)) =
-                    mul_heap_small(a_m, ac, b_m, bc, self.nvars, self.order)
-                {
-                    return Self {
-                        nvars: self.nvars,
-                        order: self.order,
-                        monoms: out_m,
-                        coeffs: CoeffStorageZZ::Small(out_c),
-                    };
+                match mul_heap_small(a_m, ac, b_m, bc, self.nvars, self.order, limit) {
+                    MulOutcome::Ok((out_m, out_c)) => {
+                        return Ok(Self {
+                            nvars: self.nvars,
+                            order: self.order,
+                            monoms: out_m,
+                            coeffs: CoeffStorageZZ::Small(out_c),
+                        });
+                    }
+                    MulOutcome::BudgetExceeded(lim) => {
+                        return Err(PolyError::BudgetExceeded { limit: lim });
+                    }
+                    MulOutcome::Overflow => {}
                 }
                 let ab = ac.iter().map(|&c| IBig::from(c)).collect::<Vec<_>>();
                 let bb = bc.iter().map(|&c| IBig::from(c)).collect::<Vec<_>>();
-                let (out_m, out_c) = mul_heap_big(a_m, &ab, b_m, &bb, self.nvars, self.order);
-                Self {
+                let (out_m, out_c) =
+                    mul_heap_big(a_m, &ab, b_m, &bb, self.nvars, self.order, limit)?;
+                Ok(Self {
                     nvars: self.nvars,
                     order: self.order,
                     monoms: out_m,
                     coeffs: CoeffStorageZZ::Big(out_c),
-                }
+                })
             }
             _ => {
                 let ab = a_c.to_big_vec();
                 let bb = b_c.to_big_vec();
-                let (out_m, out_c) = mul_heap_big(a_m, &ab, b_m, &bb, self.nvars, self.order);
-                Self {
+                let (out_m, out_c) =
+                    mul_heap_big(a_m, &ab, b_m, &bb, self.nvars, self.order, limit)?;
+                Ok(Self {
                     nvars: self.nvars,
                     order: self.order,
                     monoms: out_m,
                     coeffs: CoeffStorageZZ::Big(out_c),
-                }
+                })
             }
         }
     }
 
     pub fn pow(&self, exp: u32) -> Self {
+        self.pow_checked(exp, None)
+            .expect("unbounded pow cannot exceed budget")
+    }
+
+    pub fn pow_checked(&self, exp: u32, max_terms: Option<usize>) -> Result<Self, PolyError> {
         if exp == 0 {
-            return Self::one(self.nvars, self.order);
+            return Ok(Self::one(self.nvars, self.order));
         }
         if exp == 1 || self.is_zero() {
-            return self.clone();
+            return Ok(self.clone());
         }
         let deg = self.monoms.max_total_deg(self.nvars, self.order);
         let max_deg = deg.saturating_mul(exp as u64);
@@ -653,12 +715,12 @@ impl PolyZZ {
             } else {
                 CoeffStorageZZ::Big(vec![cp])
             };
-            return Self {
+            return Ok(Self {
                 nvars: self.nvars,
                 order: self.order,
                 monoms: out_m,
                 coeffs,
-            };
+            });
         }
 
         let base = Self {
@@ -668,13 +730,14 @@ impl PolyZZ {
             coeffs: self.coeffs.clone(),
         };
 
-        // Linear Johnson-heap chain for small bases (e.g. `(x+y+z+1)^20` has heap size 4!).
-        if base.len() <= 16 && exp <= 64 {
+        // Linear Johnson-heap chain for small bases (e.g. `(x+y+z+1)^20` has heap size 4,
+        // and DoS inputs like `(x+y+z+w+1)^100` hit `max_terms` in < 5 ms with a tiny heap!).
+        if base.len() <= 16 && exp <= 256 {
             let mut acc = base.clone();
             for _ in 1..exp {
-                acc = acc.mul_with_packing(&base, kind);
+                acc = acc.mul_with_packing_checked(&base, kind, max_terms)?;
             }
-            return acc;
+            return Ok(acc);
         }
 
         // Binary exponentiation for larger bases or high exponents.
@@ -684,31 +747,54 @@ impl PolyZZ {
         let mut e = exp;
         while e > 0 {
             if (e & 1) == 1 {
-                res = res.mul_with_packing(&b, kind);
+                res = res.mul_with_packing_checked(&b, kind, max_terms)?;
             }
             e >>= 1;
             if e > 0 {
-                b = b.mul_with_packing(&b, kind);
+                b = b.mul_with_packing_checked(&b, kind, max_terms)?;
             }
         }
-        res
+        Ok(res)
     }
 
     /// Multivariate Euclidean division over $\mathbb{Z}$ returning `(quotient, remainder)`.
     ///
     /// Note: strictly requires `LC(divisor)` to divide `LC(cur)` in $\mathbb{Z}$ to emit a quotient term.
     pub fn div_rem(&self, divisor: &Self) -> Result<(Self, Self), PolyError> {
-        self.div_impl(divisor, false)
+        self.div_impl(divisor, false, None)
+            .map(|opt| opt.expect("div_rem always succeeds for non-zero divisor"))
+    }
+
+    pub fn div_rem_checked(
+        &self,
+        divisor: &Self,
+        max_terms: Option<usize>,
+    ) -> Result<(Self, Self), PolyError> {
+        self.div_impl(divisor, false, max_terms)
             .map(|opt| opt.expect("div_rem always succeeds for non-zero divisor"))
     }
 
     /// Fail-fast exact division over $\mathbb{Z}$: returns `Ok(None)` on the first
     /// leading term not divisible by `LT(divisor)`.
     pub fn try_div_exact(&self, divisor: &Self) -> Result<Option<Self>, PolyError> {
-        Ok(self.div_impl(divisor, true)?.map(|(q, _)| q))
+        Ok(self.div_impl(divisor, true, None)?.map(|(q, _)| q))
     }
 
-    fn div_impl(&self, divisor: &Self, exact_only: bool) -> Result<Option<(Self, Self)>, PolyError> {
+    pub fn try_div_exact_checked(
+        &self,
+        divisor: &Self,
+        max_terms: Option<usize>,
+    ) -> Result<Option<Self>, PolyError> {
+        Ok(self.div_impl(divisor, true, max_terms)?.map(|(q, _)| q))
+    }
+
+    fn div_impl(
+        &self,
+        divisor: &Self,
+        exact_only: bool,
+        max_terms: Option<usize>,
+    ) -> Result<Option<(Self, Self)>, PolyError> {
+        let limit = max_terms.unwrap_or(usize::MAX);
         if divisor.is_zero() {
             return Err(PolyError::DivisionByZero);
         }
@@ -737,7 +823,7 @@ impl PolyZZ {
         if let (CoeffStorageZZ::Small(fc), CoeffStorageZZ::Small(gc)) =
             (&self.coeffs, &divisor.coeffs)
         {
-            match div_dispatch_small(&f_m, fc, &g_m, gc, self.nvars, self.order, exact_only) {
+            match div_dispatch_small(&f_m, fc, &g_m, gc, self.nvars, self.order, exact_only, limit) {
                 DivOutcome::Exact((qm, qc, rm, rc)) => {
                     return Ok(Some((
                         Self {
@@ -755,6 +841,9 @@ impl PolyZZ {
                     )));
                 }
                 DivOutcome::NotDivisible => return Ok(None),
+                DivOutcome::BudgetExceeded(lim) => {
+                    return Err(PolyError::BudgetExceeded { limit: lim });
+                }
                 DivOutcome::Overflow => {}
             }
         }
@@ -762,7 +851,7 @@ impl PolyZZ {
         // BigInt packed Monagan–Pearce heap division.
         let fb = self.coeffs.to_big_vec();
         let gb = divisor.coeffs.to_big_vec();
-        match div_dispatch_big(&f_m, &fb, &g_m, &gb, self.nvars, self.order, exact_only) {
+        match div_dispatch_big(&f_m, &fb, &g_m, &gb, self.nvars, self.order, exact_only, limit) {
             DivOutcome::Exact((qm, qc, rm, rc)) => Ok(Some((
                 Self {
                     nvars: self.nvars,
@@ -778,6 +867,7 @@ impl PolyZZ {
                 },
             ))),
             DivOutcome::NotDivisible => Ok(None),
+            DivOutcome::BudgetExceeded(lim) => Err(PolyError::BudgetExceeded { limit: lim }),
             DivOutcome::Overflow => {
                 // Guard-bit overflow in packed key addition: fall back to Flat storage.
                 let ff = self.monoms.convert_to(PackingKind::Flat, self.nvars, self.order);
@@ -787,7 +877,7 @@ impl PolyZZ {
                 else {
                     unreachable!()
                 };
-                match heap_div_flat_big(fd, &fb, gd, &gb, self.nvars, self.order, exact_only) {
+                match heap_div_flat_big(fd, &fb, gd, &gb, self.nvars, self.order, exact_only, limit) {
                     DivOutcome::Exact((qd, qc, rd, rc)) => Ok(Some((
                         Self {
                             nvars: self.nvars,
@@ -809,6 +899,7 @@ impl PolyZZ {
                         },
                     ))),
                     DivOutcome::NotDivisible => Ok(None),
+                    DivOutcome::BudgetExceeded(lim) => Err(PolyError::BudgetExceeded { limit: lim }),
                     DivOutcome::Overflow => unreachable!("Flat BigInt division cannot overflow"),
                 }
             }
@@ -975,16 +1066,27 @@ fn grow_hash_u64(keys: &mut Vec<u64>, vals: &mut Vec<i128>, shift: &mut u32) {
     *shift = new_shift;
 }
 
+enum MulOutcome<T> {
+    Ok(T),
+    Overflow,
+    BudgetExceeded(usize),
+}
+
 fn hash_mul_packed_u64_small(
     a_m: &[u64],
     a_c: &[i64],
     b_m: &[u64],
     b_c: &[i64],
     xor_mask: u64,
-) -> Option<(Vec<u64>, Vec<i64>)> {
+    limit: usize,
+) -> MulOutcome<(Vec<u64>, Vec<i64>)> {
     let na = a_m.len();
     let nb = b_m.len();
-    let est = (na + nb).saturating_mul(4).max(64).min(na * nb * 2 + 64);
+    let est = (na + nb)
+        .saturating_mul(4)
+        .max(64)
+        .min((na.saturating_mul(nb).saturating_mul(2)).saturating_add(64))
+        .min(limit.saturating_mul(2).max(64));
     let cap = est.next_power_of_two();
     let mut shift = 64 - cap.trailing_zeros();
     let mut keys = vec![u64::MAX; cap];
@@ -1002,13 +1104,19 @@ fn hash_mul_packed_u64_small(
             loop {
                 let slot_k = keys[idx];
                 if slot_k == k {
-                    vals[idx] = vals[idx].checked_add(prod)?;
+                    let Some(next_v) = vals[idx].checked_add(prod) else {
+                        return MulOutcome::Overflow;
+                    };
+                    vals[idx] = next_v;
                     break;
                 }
                 if slot_k == u64::MAX {
+                    count += 1;
+                    if count > limit {
+                        return MulOutcome::BudgetExceeded(limit);
+                    }
                     keys[idx] = k;
                     vals[idx] = prod;
-                    count += 1;
                     if count * 2 >= keys.len() {
                         grow_hash_u64(&mut keys, &mut vals, &mut shift);
                     }
@@ -1019,10 +1127,15 @@ fn hash_mul_packed_u64_small(
         }
     }
 
-    let mut entries: Vec<(u64, u64, i64)> = Vec::with_capacity(count);
+    let mut entries: Vec<(u64, u64, i64)> = Vec::with_capacity(count.min(limit));
     for (&k, &v) in keys.iter().zip(vals.iter()) {
         if k != u64::MAX && v != 0 {
-            let small = i64::try_from(v).ok()?;
+            if entries.len() >= limit {
+                return MulOutcome::BudgetExceeded(limit);
+            }
+            let Ok(small) = i64::try_from(v) else {
+                return MulOutcome::Overflow;
+            };
             entries.push((k ^ xor_mask, k, small));
         }
     }
@@ -1033,7 +1146,7 @@ fn hash_mul_packed_u64_small(
         out_m.push(k);
         out_c.push(c);
     }
-    Some((out_m, out_c))
+    MulOutcome::Ok((out_m, out_c))
 }
 
 fn grow_hash_u128(keys: &mut Vec<u128>, vals: &mut Vec<i128>, shift: &mut u32) {
@@ -1063,10 +1176,15 @@ fn hash_mul_packed_u128_small(
     b_m: &[u128],
     b_c: &[i64],
     xor_mask: u128,
-) -> Option<(Vec<u128>, Vec<i64>)> {
+    limit: usize,
+) -> MulOutcome<(Vec<u128>, Vec<i64>)> {
     let na = a_m.len();
     let nb = b_m.len();
-    let est = (na + nb).saturating_mul(4).max(64).min(na * nb * 2 + 64);
+    let est = (na + nb)
+        .saturating_mul(4)
+        .max(64)
+        .min((na.saturating_mul(nb).saturating_mul(2)).saturating_add(64))
+        .min(limit.saturating_mul(2).max(64));
     let cap = est.next_power_of_two();
     let mut shift = 64 - cap.trailing_zeros();
     let mut keys = vec![u128::MAX; cap];
@@ -1084,13 +1202,19 @@ fn hash_mul_packed_u128_small(
             loop {
                 let slot_k = keys[idx];
                 if slot_k == k {
-                    vals[idx] = vals[idx].checked_add(prod)?;
+                    let Some(next_v) = vals[idx].checked_add(prod) else {
+                        return MulOutcome::Overflow;
+                    };
+                    vals[idx] = next_v;
                     break;
                 }
                 if slot_k == u128::MAX {
+                    count += 1;
+                    if count > limit {
+                        return MulOutcome::BudgetExceeded(limit);
+                    }
                     keys[idx] = k;
                     vals[idx] = prod;
-                    count += 1;
                     if count * 2 >= keys.len() {
                         grow_hash_u128(&mut keys, &mut vals, &mut shift);
                     }
@@ -1101,10 +1225,15 @@ fn hash_mul_packed_u128_small(
         }
     }
 
-    let mut entries: Vec<(u128, u128, i64)> = Vec::with_capacity(count);
+    let mut entries: Vec<(u128, u128, i64)> = Vec::with_capacity(count.min(limit));
     for (&k, &v) in keys.iter().zip(vals.iter()) {
         if k != u128::MAX && v != 0 {
-            let small = i64::try_from(v).ok()?;
+            if entries.len() >= limit {
+                return MulOutcome::BudgetExceeded(limit);
+            }
+            let Ok(small) = i64::try_from(v) else {
+                return MulOutcome::Overflow;
+            };
             entries.push((k ^ xor_mask, k, small));
         }
     }
@@ -1115,7 +1244,7 @@ fn hash_mul_packed_u128_small(
         out_m.push(k);
         out_c.push(c);
     }
-    Some((out_m, out_c))
+    MulOutcome::Ok((out_m, out_c))
 }
 
 fn heap_mul_packed_small<K: Copy + Eq>(
@@ -1125,7 +1254,8 @@ fn heap_mul_packed_small<K: Copy + Eq>(
     b_c: &[i64],
     add_key: impl Fn(K, K) -> K,
     cmp: impl Fn(K, K) -> Ordering,
-) -> Option<(Vec<K>, Vec<i64>)> {
+    limit: usize,
+) -> MulOutcome<(Vec<K>, Vec<i64>)> {
     let na = a_m.len();
     let nb = b_m.len();
     let mut heap: Vec<HeapItem<K>> = Vec::with_capacity(na);
@@ -1140,8 +1270,8 @@ fn heap_mul_packed_small<K: Copy + Eq>(
         sift_down(&mut heap, i, &cmp);
     }
 
-    let mut out_m: Vec<K> = Vec::with_capacity(na + nb);
-    let mut out_c: Vec<i64> = Vec::with_capacity(na + nb);
+    let mut out_m: Vec<K> = Vec::with_capacity((na + nb).min(limit));
+    let mut out_c: Vec<i64> = Vec::with_capacity((na + nb).min(limit));
 
     while !heap.is_empty() {
         let cur_key = heap[0].key;
@@ -1150,7 +1280,10 @@ fn heap_mul_packed_small<K: Copy + Eq>(
         while !heap.is_empty() && heap[0].key == cur_key {
             let item = heap[0];
             let prod = (a_c[item.a_idx] as i128) * (b_c[item.b_idx] as i128);
-            acc = acc.checked_add(prod)?;
+            let Some(next_acc) = acc.checked_add(prod) else {
+                return MulOutcome::Overflow;
+            };
+            acc = next_acc;
             let next_b = item.b_idx + 1;
             if next_b < nb {
                 heap[0] = HeapItem {
@@ -1169,12 +1302,17 @@ fn heap_mul_packed_small<K: Copy + Eq>(
         }
 
         if acc != 0 {
-            let small = i64::try_from(acc).ok()?;
+            if out_m.len() >= limit {
+                return MulOutcome::BudgetExceeded(limit);
+            }
+            let Ok(small) = i64::try_from(acc) else {
+                return MulOutcome::Overflow;
+            };
             out_m.push(cur_key);
             out_c.push(small);
         }
     }
-    Some((out_m, out_c))
+    MulOutcome::Ok((out_m, out_c))
 }
 
 fn heap_mul_packed_big<K: Copy + Eq>(
@@ -1184,7 +1322,8 @@ fn heap_mul_packed_big<K: Copy + Eq>(
     b_c: &[IBig],
     add_key: impl Fn(K, K) -> K,
     cmp: impl Fn(K, K) -> Ordering,
-) -> (Vec<K>, Vec<IBig>) {
+    limit: usize,
+) -> Result<(Vec<K>, Vec<IBig>), PolyError> {
     let na = a_m.len();
     let nb = b_m.len();
     let mut heap: Vec<HeapItem<K>> = Vec::with_capacity(na);
@@ -1199,8 +1338,8 @@ fn heap_mul_packed_big<K: Copy + Eq>(
         sift_down(&mut heap, i, &cmp);
     }
 
-    let mut out_m: Vec<K> = Vec::with_capacity(na + nb);
-    let mut out_c: Vec<IBig> = Vec::with_capacity(na + nb);
+    let mut out_m: Vec<K> = Vec::with_capacity((na + nb).min(limit));
+    let mut out_c: Vec<IBig> = Vec::with_capacity((na + nb).min(limit));
 
     while !heap.is_empty() {
         let cur_key = heap[0].key;
@@ -1227,11 +1366,14 @@ fn heap_mul_packed_big<K: Copy + Eq>(
         }
 
         if acc != IBig::ZERO {
+            if out_m.len() >= limit {
+                return Err(PolyError::BudgetExceeded { limit });
+            }
             out_m.push(cur_key);
             out_c.push(acc);
         }
     }
-    (out_m, out_c)
+    Ok((out_m, out_c))
 }
 
 fn mul_heap_small(
@@ -1241,46 +1383,62 @@ fn mul_heap_small(
     b_c: &[i64],
     nvars: usize,
     order: MonomialOrder,
-) -> Option<(MonomialStorage, Vec<i64>)> {
-    let use_hash = a_c.len().saturating_mul(b_c.len()) <= HASH_MUL_MAX_PRODS;
+    limit: usize,
+) -> MulOutcome<(MonomialStorage, Vec<i64>)> {
+    // For tiny multipliers (e.g. `<= 8` terms), the Johnson heap stays in 2 cache lines,
+    // skips sorting/hash-table allocation, and aborts immediately on `max_terms`!
+    let use_hash = a_c.len() > 8 && a_c.len().saturating_mul(b_c.len()) <= HASH_MUL_MAX_PRODS;
+    let map_out = |res: MulOutcome<(Vec<u64>, Vec<i64>)>, wrap: fn(Vec<u64>) -> MonomialStorage| match res {
+        MulOutcome::Ok((m, c)) => MulOutcome::Ok((wrap(m), c)),
+        MulOutcome::Overflow => MulOutcome::Overflow,
+        MulOutcome::BudgetExceeded(l) => MulOutcome::BudgetExceeded(l),
+    };
+    let map_out128 = |res: MulOutcome<(Vec<u128>, Vec<i64>)>, wrap: fn(Vec<u128>) -> MonomialStorage| match res {
+        MulOutcome::Ok((m, c)) => MulOutcome::Ok((wrap(m), c)),
+        MulOutcome::Overflow => MulOutcome::Overflow,
+        MulOutcome::BudgetExceeded(l) => MulOutcome::BudgetExceeded(l),
+    };
     match (a_m, b_m) {
         (MonomialStorage::PackedU64_8(am), MonomialStorage::PackedU64_8(bm)) => {
-            if use_hash {
-                hash_mul_packed_u64_small(am, a_c, bm, b_c, grevlex_xor_u64_8(order))
+            let r = if use_hash {
+                hash_mul_packed_u64_small(am, a_c, bm, b_c, grevlex_xor_u64_8(order), limit)
             } else {
-                heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u64_8(x, y, order))
-            }
-            .map(|(m, c)| (MonomialStorage::PackedU64_8(m), c))
+                heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u64_8(x, y, order), limit)
+            };
+            map_out(r, MonomialStorage::PackedU64_8)
         }
         (MonomialStorage::PackedU64_16(am), MonomialStorage::PackedU64_16(bm)) => {
-            if use_hash {
-                hash_mul_packed_u64_small(am, a_c, bm, b_c, grevlex_xor_u64_16(order))
+            let r = if use_hash {
+                hash_mul_packed_u64_small(am, a_c, bm, b_c, grevlex_xor_u64_16(order), limit)
             } else {
-                heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u64_16(x, y, order))
-            }
-            .map(|(m, c)| (MonomialStorage::PackedU64_16(m), c))
+                heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u64_16(x, y, order), limit)
+            };
+            map_out(r, MonomialStorage::PackedU64_16)
         }
         (MonomialStorage::PackedU128_8(am), MonomialStorage::PackedU128_8(bm)) => {
-            if use_hash {
-                hash_mul_packed_u128_small(am, a_c, bm, b_c, grevlex_xor_u128_8(order))
+            let r = if use_hash {
+                hash_mul_packed_u128_small(am, a_c, bm, b_c, grevlex_xor_u128_8(order), limit)
             } else {
-                heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u128_8(x, y, order))
-            }
-            .map(|(m, c)| (MonomialStorage::PackedU128_8(m), c))
+                heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u128_8(x, y, order), limit)
+            };
+            map_out128(r, MonomialStorage::PackedU128_8)
         }
         (MonomialStorage::PackedU128_16(am), MonomialStorage::PackedU128_16(bm)) => {
-            if use_hash {
-                hash_mul_packed_u128_small(am, a_c, bm, b_c, grevlex_xor_u128_16(order))
+            let r = if use_hash {
+                hash_mul_packed_u128_small(am, a_c, bm, b_c, grevlex_xor_u128_16(order), limit)
             } else {
-                heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u128_16(x, y, order))
-            }
-            .map(|(m, c)| (MonomialStorage::PackedU128_16(m), c))
+                heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u128_16(x, y, order), limit)
+            };
+            map_out128(r, MonomialStorage::PackedU128_16)
         }
         (
             MonomialStorage::Flat { stride, data: ad },
             MonomialStorage::Flat { data: bd, .. },
-        ) => mul_flat_small(ad, a_c, bd, b_c, *stride, nvars, order)
-            .map(|(d, c)| (MonomialStorage::Flat { stride: *stride, data: d }, c)),
+        ) => match mul_flat_small(ad, a_c, bd, b_c, *stride, nvars, order, limit) {
+            MulOutcome::Ok((d, c)) => MulOutcome::Ok((MonomialStorage::Flat { stride: *stride, data: d }, c)),
+            MulOutcome::Overflow => MulOutcome::Overflow,
+            MulOutcome::BudgetExceeded(l) => MulOutcome::BudgetExceeded(l),
+        },
         _ => unreachable!(),
     }
 }
@@ -1292,39 +1450,41 @@ fn mul_heap_big(
     b_c: &[IBig],
     nvars: usize,
     order: MonomialOrder,
-) -> (MonomialStorage, Vec<IBig>) {
+    limit: usize,
+) -> Result<(MonomialStorage, Vec<IBig>), PolyError> {
     match (a_m, b_m) {
         (MonomialStorage::PackedU64_8(am), MonomialStorage::PackedU64_8(bm)) => {
             let (m, c) =
-                heap_mul_packed_big(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u64_8(x, y, order));
-            (MonomialStorage::PackedU64_8(m), c)
+                heap_mul_packed_big(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u64_8(x, y, order), limit)?;
+            Ok((MonomialStorage::PackedU64_8(m), c))
         }
         (MonomialStorage::PackedU64_16(am), MonomialStorage::PackedU64_16(bm)) => {
             let (m, c) =
-                heap_mul_packed_big(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u64_16(x, y, order));
-            (MonomialStorage::PackedU64_16(m), c)
+                heap_mul_packed_big(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u64_16(x, y, order), limit)?;
+            Ok((MonomialStorage::PackedU64_16(m), c))
         }
         (MonomialStorage::PackedU128_8(am), MonomialStorage::PackedU128_8(bm)) => {
             let (m, c) =
-                heap_mul_packed_big(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u128_8(x, y, order));
-            (MonomialStorage::PackedU128_8(m), c)
+                heap_mul_packed_big(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u128_8(x, y, order), limit)?;
+            Ok((MonomialStorage::PackedU128_8(m), c))
         }
         (MonomialStorage::PackedU128_16(am), MonomialStorage::PackedU128_16(bm)) => {
             let (m, c) =
-                heap_mul_packed_big(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u128_16(x, y, order));
-            (MonomialStorage::PackedU128_16(m), c)
+                heap_mul_packed_big(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u128_16(x, y, order), limit)?;
+            Ok((MonomialStorage::PackedU128_16(m), c))
         }
         (
             MonomialStorage::Flat { stride, data: ad },
             MonomialStorage::Flat { data: bd, .. },
         ) => {
-            let (d, c) = mul_flat_big(ad, a_c, bd, b_c, *stride, nvars, order);
-            (MonomialStorage::Flat { stride: *stride, data: d }, c)
+            let (d, c) = mul_flat_big(ad, a_c, bd, b_c, *stride, nvars, order, limit)?;
+            Ok((MonomialStorage::Flat { stride: *stride, data: d }, c))
         }
         _ => unreachable!(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mul_flat_small(
     ad: &[u32],
     ac: &[i64],
@@ -1333,10 +1493,11 @@ fn mul_flat_small(
     stride: usize,
     nvars: usize,
     order: MonomialOrder,
-) -> Option<(Vec<u32>, Vec<i64>)> {
+    limit: usize,
+) -> MulOutcome<(Vec<u32>, Vec<i64>)> {
     let na = ac.len();
     let nb = bc.len();
-    let mut prods: Vec<(Vec<u32>, i128)> = Vec::with_capacity(na * nb);
+    let mut prods: Vec<(Vec<u32>, i128)> = Vec::with_capacity(na.saturating_mul(nb).min(limit.saturating_mul(8)));
     for i in 0..na {
         let sa = &ad[i * stride..i * stride + nvars];
         for j in 0..nb {
@@ -1353,19 +1514,28 @@ fn mul_flat_small(
         let mut acc = prods[i].1;
         let mut j = i + 1;
         while j < prods.len() && prods[j].0 == prods[i].0 {
-            acc = acc.checked_add(prods[j].1)?;
+            let Some(next_acc) = acc.checked_add(prods[j].1) else {
+                return MulOutcome::Overflow;
+            };
+            acc = next_acc;
             j += 1;
         }
         if acc != 0 {
-            let s = i64::try_from(acc).ok()?;
+            if out_c.len() >= limit {
+                return MulOutcome::BudgetExceeded(limit);
+            }
+            let Ok(s) = i64::try_from(acc) else {
+                return MulOutcome::Overflow;
+            };
             out_d.extend_from_slice(&prods[i].0);
             out_c.push(s);
         }
         i = j;
     }
-    Some((out_d, out_c))
+    MulOutcome::Ok((out_d, out_c))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mul_flat_big(
     ad: &[u32],
     ac: &[IBig],
@@ -1374,10 +1544,11 @@ fn mul_flat_big(
     stride: usize,
     nvars: usize,
     order: MonomialOrder,
-) -> (Vec<u32>, Vec<IBig>) {
+    limit: usize,
+) -> Result<(Vec<u32>, Vec<IBig>), PolyError> {
     let na = ac.len();
     let nb = bc.len();
-    let mut prods: Vec<(Vec<u32>, IBig)> = Vec::with_capacity(na * nb);
+    let mut prods: Vec<(Vec<u32>, IBig)> = Vec::with_capacity(na.saturating_mul(nb).min(limit.saturating_mul(8)));
     for i in 0..na {
         let sa = &ad[i * stride..i * stride + nvars];
         for j in 0..nb {
@@ -1398,12 +1569,15 @@ fn mul_flat_big(
             j += 1;
         }
         if acc != IBig::ZERO {
+            if out_c.len() >= limit {
+                return Err(PolyError::BudgetExceeded { limit });
+            }
             out_d.extend_from_slice(&prods[i].0);
             out_c.push(acc);
         }
         i = j;
     }
-    (out_d, out_c)
+    Ok((out_d, out_c))
 }
 
 // --- Monagan–Pearce binary-heap multivariate division ---
@@ -1412,6 +1586,7 @@ pub(crate) enum DivOutcome<T> {
     Exact(T),
     NotDivisible,
     Overflow,
+    BudgetExceeded(usize),
 }
 
 #[inline]
@@ -1439,6 +1614,7 @@ fn heap_div_packed_small<K: Copy + Eq>(
     g_m: &[K],
     g_c: &[i64],
     exact_only: bool,
+    limit: usize,
     div_key: impl Fn(K, K) -> Option<K>,
     add_checked: impl Fn(K, K) -> Option<K>,
     cmp: impl Fn(K, K) -> Ordering,
@@ -1538,6 +1714,9 @@ fn heap_div_packed_small<K: Copy + Eq>(
             let Ok(q_new_c) = i64::try_from(acc / g_lc) else {
                 return DivOutcome::Overflow;
             };
+            if q_c.len().saturating_add(r_c.len()) >= limit {
+                return DivOutcome::BudgetExceeded(limit);
+            }
             let k = q_m.len();
             q_m.push(q_new_m);
             q_c.push(q_new_c);
@@ -1560,6 +1739,9 @@ fn heap_div_packed_small<K: Copy + Eq>(
             let Ok(rv) = i64::try_from(acc) else {
                 return DivOutcome::Overflow;
             };
+            if q_c.len().saturating_add(r_c.len()) >= limit {
+                return DivOutcome::BudgetExceeded(limit);
+            }
             r_m.push(cur_m);
             r_c.push(rv);
         }
@@ -1575,6 +1757,7 @@ fn heap_div_packed_big<K: Copy + Eq>(
     g_m: &[K],
     g_c: &[IBig],
     exact_only: bool,
+    limit: usize,
     div_key: impl Fn(K, K) -> Option<K>,
     add_checked: impl Fn(K, K) -> Option<K>,
     cmp: impl Fn(K, K) -> Ordering,
@@ -1666,6 +1849,9 @@ fn heap_div_packed_big<K: Copy + Eq>(
         if let Some(q_new_m) = div_key(cur_m, g_lt) {
             let (q_new_c, rem) = div_rem_ibig(&acc, g_lc);
             if rem == IBig::ZERO {
+                if q_c.len().saturating_add(r_c.len()) >= limit {
+                    return DivOutcome::BudgetExceeded(limit);
+                }
                 let k = q_m.len();
                 q_m.push(q_new_m);
                 q_c.push(q_new_c);
@@ -1687,6 +1873,9 @@ fn heap_div_packed_big<K: Copy + Eq>(
 
         if exact_only {
             return DivOutcome::NotDivisible;
+        }
+        if q_c.len().saturating_add(r_c.len()) >= limit {
+            return DivOutcome::BudgetExceeded(limit);
         }
         r_m.push(cur_m);
         r_c.push(acc);
@@ -1736,7 +1925,7 @@ fn sift_up_flat(heap: &mut [FlatHeapItem], mut i: usize, order: MonomialOrder) {
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn heap_div_flat_big(
     f_d: &[u32],
     f_c: &[IBig],
@@ -1745,6 +1934,7 @@ fn heap_div_flat_big(
     nvars: usize,
     order: MonomialOrder,
     exact_only: bool,
+    limit: usize,
 ) -> DivOutcome<(Vec<u32>, Vec<IBig>, Vec<u32>, Vec<IBig>)> {
     let nf = f_c.len();
     let ng = g_c.len();
@@ -1817,6 +2007,9 @@ fn heap_div_flat_big(
         if divisible {
             let (q_new_c, rem) = div_rem_ibig(&acc, g_lc);
             if rem == IBig::ZERO {
+                if q_c.len().saturating_add(r_c.len()) >= limit {
+                    return DivOutcome::BudgetExceeded(limit);
+                }
                 let q_new_m: Vec<u32> = cur_m.iter().zip(g_lt.iter()).map(|(a, b)| a - b).collect();
                 let k = q_c.len();
                 q_d.extend_from_slice(&q_new_m);
@@ -1838,6 +2031,9 @@ fn heap_div_flat_big(
 
         if exact_only {
             return DivOutcome::NotDivisible;
+        }
+        if q_c.len().saturating_add(r_c.len()) >= limit {
+            return DivOutcome::BudgetExceeded(limit);
         }
         r_d.extend_from_slice(&cur_m);
         r_c.push(acc);
@@ -1867,6 +2063,7 @@ fn add_checked_u128_16(a: u128, b: u128) -> Option<u128> {
     if (s & GUARD_U128_16) == 0 { Some(s) } else { None }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn div_dispatch_small(
     f_m: &MonomialStorage,
     f_c: &[i64],
@@ -1875,6 +2072,7 @@ fn div_dispatch_small(
     _nvars: usize,
     order: MonomialOrder,
     exact_only: bool,
+    limit: usize,
 ) -> DivOutcome<(MonomialStorage, Vec<i64>, MonomialStorage, Vec<i64>)> {
     match (f_m, g_m) {
         (MonomialStorage::PackedU64_8(fm), MonomialStorage::PackedU64_8(gm)) => {
@@ -1884,6 +2082,7 @@ fn div_dispatch_small(
                 gm,
                 g_c,
                 exact_only,
+                limit,
                 div_exact_u64_8,
                 add_checked_u64_8,
                 |x, y| cmp_u64_8(x, y, order),
@@ -1896,6 +2095,7 @@ fn div_dispatch_small(
                 )),
                 DivOutcome::NotDivisible => DivOutcome::NotDivisible,
                 DivOutcome::Overflow => DivOutcome::Overflow,
+                DivOutcome::BudgetExceeded(l) => DivOutcome::BudgetExceeded(l),
             }
         }
         (MonomialStorage::PackedU64_16(fm), MonomialStorage::PackedU64_16(gm)) => {
@@ -1905,6 +2105,7 @@ fn div_dispatch_small(
                 gm,
                 g_c,
                 exact_only,
+                limit,
                 div_exact_u64_16,
                 add_checked_u64_16,
                 |x, y| cmp_u64_16(x, y, order),
@@ -1917,6 +2118,7 @@ fn div_dispatch_small(
                 )),
                 DivOutcome::NotDivisible => DivOutcome::NotDivisible,
                 DivOutcome::Overflow => DivOutcome::Overflow,
+                DivOutcome::BudgetExceeded(l) => DivOutcome::BudgetExceeded(l),
             }
         }
         (MonomialStorage::PackedU128_8(fm), MonomialStorage::PackedU128_8(gm)) => {
@@ -1926,6 +2128,7 @@ fn div_dispatch_small(
                 gm,
                 g_c,
                 exact_only,
+                limit,
                 div_exact_u128_8,
                 add_checked_u128_8,
                 |x, y| cmp_u128_8(x, y, order),
@@ -1938,6 +2141,7 @@ fn div_dispatch_small(
                 )),
                 DivOutcome::NotDivisible => DivOutcome::NotDivisible,
                 DivOutcome::Overflow => DivOutcome::Overflow,
+                DivOutcome::BudgetExceeded(l) => DivOutcome::BudgetExceeded(l),
             }
         }
         (MonomialStorage::PackedU128_16(fm), MonomialStorage::PackedU128_16(gm)) => {
@@ -1947,6 +2151,7 @@ fn div_dispatch_small(
                 gm,
                 g_c,
                 exact_only,
+                limit,
                 div_exact_u128_16,
                 add_checked_u128_16,
                 |x, y| cmp_u128_16(x, y, order),
@@ -1959,12 +2164,14 @@ fn div_dispatch_small(
                 )),
                 DivOutcome::NotDivisible => DivOutcome::NotDivisible,
                 DivOutcome::Overflow => DivOutcome::Overflow,
+                DivOutcome::BudgetExceeded(l) => DivOutcome::BudgetExceeded(l),
             }
         }
         _ => DivOutcome::Overflow,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn div_dispatch_big(
     f_m: &MonomialStorage,
     f_c: &[IBig],
@@ -1973,6 +2180,7 @@ fn div_dispatch_big(
     nvars: usize,
     order: MonomialOrder,
     exact_only: bool,
+    limit: usize,
 ) -> DivOutcome<(MonomialStorage, Vec<IBig>, MonomialStorage, Vec<IBig>)> {
     match (f_m, g_m) {
         (MonomialStorage::PackedU64_8(fm), MonomialStorage::PackedU64_8(gm)) => {
@@ -1982,6 +2190,7 @@ fn div_dispatch_big(
                 gm,
                 g_c,
                 exact_only,
+                limit,
                 div_exact_u64_8,
                 add_checked_u64_8,
                 |x, y| cmp_u64_8(x, y, order),
@@ -1994,6 +2203,7 @@ fn div_dispatch_big(
                 )),
                 DivOutcome::NotDivisible => DivOutcome::NotDivisible,
                 DivOutcome::Overflow => DivOutcome::Overflow,
+                DivOutcome::BudgetExceeded(l) => DivOutcome::BudgetExceeded(l),
             }
         }
         (MonomialStorage::PackedU64_16(fm), MonomialStorage::PackedU64_16(gm)) => {
@@ -2003,6 +2213,7 @@ fn div_dispatch_big(
                 gm,
                 g_c,
                 exact_only,
+                limit,
                 div_exact_u64_16,
                 add_checked_u64_16,
                 |x, y| cmp_u64_16(x, y, order),
@@ -2015,6 +2226,7 @@ fn div_dispatch_big(
                 )),
                 DivOutcome::NotDivisible => DivOutcome::NotDivisible,
                 DivOutcome::Overflow => DivOutcome::Overflow,
+                DivOutcome::BudgetExceeded(l) => DivOutcome::BudgetExceeded(l),
             }
         }
         (MonomialStorage::PackedU128_8(fm), MonomialStorage::PackedU128_8(gm)) => {
@@ -2024,6 +2236,7 @@ fn div_dispatch_big(
                 gm,
                 g_c,
                 exact_only,
+                limit,
                 div_exact_u128_8,
                 add_checked_u128_8,
                 |x, y| cmp_u128_8(x, y, order),
@@ -2036,6 +2249,7 @@ fn div_dispatch_big(
                 )),
                 DivOutcome::NotDivisible => DivOutcome::NotDivisible,
                 DivOutcome::Overflow => DivOutcome::Overflow,
+                DivOutcome::BudgetExceeded(l) => DivOutcome::BudgetExceeded(l),
             }
         }
         (MonomialStorage::PackedU128_16(fm), MonomialStorage::PackedU128_16(gm)) => {
@@ -2045,6 +2259,7 @@ fn div_dispatch_big(
                 gm,
                 g_c,
                 exact_only,
+                limit,
                 div_exact_u128_16,
                 add_checked_u128_16,
                 |x, y| cmp_u128_16(x, y, order),
@@ -2057,12 +2272,13 @@ fn div_dispatch_big(
                 )),
                 DivOutcome::NotDivisible => DivOutcome::NotDivisible,
                 DivOutcome::Overflow => DivOutcome::Overflow,
+                DivOutcome::BudgetExceeded(l) => DivOutcome::BudgetExceeded(l),
             }
         }
         (
             MonomialStorage::Flat { data: fd, .. },
             MonomialStorage::Flat { data: gd, .. },
-        ) => match heap_div_flat_big(fd, f_c, gd, g_c, nvars, order, exact_only) {
+        ) => match heap_div_flat_big(fd, f_c, gd, g_c, nvars, order, exact_only, limit) {
             DivOutcome::Exact((qd, qc, rd, rc)) => DivOutcome::Exact((
                 MonomialStorage::Flat { stride: nvars, data: qd },
                 qc,
@@ -2071,6 +2287,7 @@ fn div_dispatch_big(
             )),
             DivOutcome::NotDivisible => DivOutcome::NotDivisible,
             DivOutcome::Overflow => DivOutcome::Overflow,
+            DivOutcome::BudgetExceeded(l) => DivOutcome::BudgetExceeded(l),
         },
         _ => unreachable!(),
     }

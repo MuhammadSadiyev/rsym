@@ -20,7 +20,7 @@ pub mod noncomm;
 pub mod poly_qq;
 pub mod poly_zz;
 
-pub use bridge::{expr_to_poly_qq, expr_to_poly_zz, poly_qq_to_expr, poly_zz_to_expr};
+pub use bridge::{arena_max_terms, expr_to_poly_qq, expr_to_poly_zz, poly_qq_to_expr, poly_zz_to_expr};
 pub use dup::{DupFp, DupQQ, DupZZ};
 pub use error::PolyError;
 pub use expand::expand;
@@ -222,5 +222,24 @@ mod tests {
         let divided = p.try_div_exact(&neg_one).unwrap().unwrap();
         assert_eq!(divided.coeff_kind(), "IBig");
         assert_eq!(divided.coeffs.get_ibig(0), expected_pos);
+    }
+
+    #[test]
+    fn poly_max_terms_budget_stops_fast() {
+        let mut arena = Arena::with_limits(Some(50_000), Some(200_000));
+        let e = parser::parse_expr(&mut arena, "(x + y + z + w + 1)**100").unwrap();
+        let t0 = std::time::Instant::now();
+        let err = expand(&mut arena, e).unwrap_err();
+        let dt = t0.elapsed();
+        assert!(matches!(
+            err,
+            rsym_core::ArenaError::NodeBudgetExceeded { limit: 50_000 }
+        ));
+        let max_ms = if cfg!(debug_assertions) { 500 } else { 50 };
+        assert!(
+            dt.as_millis() < max_ms,
+            "DoS expand took {} ms (must be < {max_ms} ms)",
+            dt.as_millis()
+        );
     }
 }

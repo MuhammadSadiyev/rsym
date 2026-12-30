@@ -2,6 +2,10 @@
 name = "rsym-py"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PyO3 Python bindings for rsym (published via PyPI/maturin, not crates.io)"
+publish = false
 
 [lib]
 name = "_rsym"
@@ -16,11 +20,11 @@ dashu-int = { workspace = true }
 dashu-ratio = { workspace = true }
 pyo3 = { workspace = true }
 rustc-hash = { workspace = true }
-rsym-core = { path = "../rsym-core" }
-rsym-polys = { path = "../rsym-polys" }
-rsym-matrices = { path = "../rsym-matrices" }
-rsym-calculus = { path = "../rsym-calculus" }
-rsym-simplify = { path = "../rsym-simplify" }
-rsym-solvers = { path = "../rsym-solvers" }
-rsym-integrate = { path = "../rsym-integrate" }
-rsym-ode = { path = "../rsym-ode" }
+rsym-core = { version = "0.1.0", path = "../rsym-core" }
+rsym-polys = { version = "0.1.0", path = "../rsym-polys" }
+rsym-matrices = { version = "0.1.0", path = "../rsym-matrices" }
+rsym-calculus = { version = "0.1.0", path = "../rsym-calculus" }
+rsym-simplify = { version = "0.1.0", path = "../rsym-simplify" }
+rsym-solvers = { version = "0.1.0", path = "../rsym-solvers" }
+rsym-integrate = { version = "0.1.0", path = "../rsym-integrate" }
+rsym-ode = { version = "0.1.0", path = "../rsym-ode" }

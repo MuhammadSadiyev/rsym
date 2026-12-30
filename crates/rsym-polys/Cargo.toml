@@ -2,10 +2,13 @@
 name = "rsym-polys"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Bit-packed multivariate polynomials, modular/heuristic GCD, Wang factorization, and reduced Groebner bases for rsym"
 
 [dependencies]
 dashu-int.workspace = true
 dashu-ratio.workspace = true
 hashbrown.workspace = true
-rsym-core = { path = "../rsym-core" }
+rsym-core = { version = "0.1.0", path = "../rsym-core" }
 rustc-hash.workspace = true

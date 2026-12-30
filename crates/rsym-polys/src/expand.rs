@@ -106,11 +106,19 @@ pub fn expand(arena: &mut Arena, root: ExprId) -> Result<ExprId, ArenaError> {
         let mut gens = Vec::new();
         let mut seen = FxHashSet::default();
         if collect_poly_gens(arena, root, &mut gens, &mut seen) {
-            if let Ok(pz) = expr_to_poly_zz(arena, root, &gens, MonomialOrder::Grevlex) {
-                return poly_zz_to_expr(arena, &pz, &gens);
+            match expr_to_poly_zz(arena, root, &gens, MonomialOrder::Grevlex) {
+                Ok(pz) => return poly_zz_to_expr(arena, &pz, &gens),
+                Err(crate::error::PolyError::BudgetExceeded { limit }) => {
+                    return Err(ArenaError::NodeBudgetExceeded { limit });
+                }
+                Err(_) => {}
             }
-            if let Ok(pq) = expr_to_poly_qq(arena, root, &gens, MonomialOrder::Grevlex) {
-                return poly_qq_to_expr(arena, &pq, &gens);
+            match expr_to_poly_qq(arena, root, &gens, MonomialOrder::Grevlex) {
+                Ok(pq) => return poly_qq_to_expr(arena, &pq, &gens),
+                Err(crate::error::PolyError::BudgetExceeded { limit }) => {
+                    return Err(ArenaError::NodeBudgetExceeded { limit });
+                }
+                Err(_) => {}
             }
         }
     }

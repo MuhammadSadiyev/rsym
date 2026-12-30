@@ -125,10 +125,11 @@ All benchmarks construct a fresh `rsym.Context()` per iteration, clear SymPy's `
 - **Throughput:** `rsym` = **21.53 ms** (**9,754 pairs/s**, **210/210** exact) vs SymPy 1.14 = **4,931.35 ms** (**43 pairs/s**, **208/210** — `sp.simplify` alone misses `sin(x)^6 + cos(x)^6 + 3*sin(x)^2*cos(x)^2 - 1 == 0`) → **229.0× faster**.
 - **Adversarial containment (`Context(max_nodes=50_000, max_pool_entries=200_000)`):** **5/5 safely contained**:
   - `(x+y+z+1)**500`: `0.06 ms` (guarded unexpanded, `nodes=8`)
-  - `(x+y+z+w+1)**40`: `463.02 ms` (`MemoryError: node budget exceeded`)
+  - `(x+y+z+w+1)**40`: `18.92 ms` (`MemoryError: node budget exceeded`, down from 463 ms)
+  - `(x+y+z+w+1)**100`: `15.09 ms` (`MemoryError: node budget exceeded`, prevented in `PolyZZ`)
   - 180-deep nested `sin(...)`: `4.21 ms` (iterative diff, no stack overflow)
   - `Cyclic-6` Gröbner (`max_steps=150, max_coeff_bits=4096`): `3.49 ms` (`MemoryError: polynomial work budget exceeded`)
-  - `((x+y+z+w+1)**40 - (x-y+z+w+1)**40)/(2*y)`: `1,101.52 ms` (`MemoryError: node budget exceeded`)
+  - `((x+y+z+w+1)**40 - (x-y+z+w+1)**40)/(2*y)`: `16.08 ms` (`MemoryError: polynomial work budget exceeded`, down from 1,101 ms)
 
 #### #2 — 3-DOF Planar Robot Euler–Lagrange Dynamics (`100,000` trajectory points)
 Accuracy vs SymPy + NumPy: `max_abs_err = 4.263e-14`, `M * M_inv` residual `= 1.110e-15`.

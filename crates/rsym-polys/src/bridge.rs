@@ -10,6 +10,16 @@ use crate::monomial::MonomialOrder;
 use crate::poly_qq::PolyQQ;
 use crate::poly_zz::PolyZZ;
 
+/// Derives a safe polynomial term budget from the enclosing [`Arena`]'s DoS limits.
+pub fn arena_max_terms(arena: &Arena) -> Option<usize> {
+    match (arena.max_nodes(), arena.max_pool_entries()) {
+        (Some(n), Some(p)) => Some(n.min(p).max(1)),
+        (Some(n), None) => Some(n.max(1)),
+        (None, Some(p)) => Some(p.max(1)),
+        (None, None) => None,
+    }
+}
+
 /// Converts an expression over explicit commutative generators `gens` into `PolyZZ`.
 pub fn expr_to_poly_zz(
     arena: &Arena,
@@ -21,7 +31,8 @@ pub fn expr_to_poly_zz(
     for (i, &g) in gens.iter().enumerate() {
         gen_map.insert(g, i);
     }
-    convert_zz(arena, expr, &gen_map, gens.len(), order)
+    let max_terms = arena_max_terms(arena);
+    convert_zz(arena, expr, &gen_map, gens.len(), order, max_terms)
 }
 
 fn convert_zz(
@@ -30,6 +41,7 @@ fn convert_zz(
     gen_map: &FxHashMap<ExprId, usize>,
     nvars: usize,
     order: MonomialOrder,
+    max_terms: Option<usize>,
 ) -> Result<PolyZZ, PolyError> {
     if let Some(&idx) = gen_map.get(&expr) {
         return Ok(PolyZZ::from_var(nvars, order, idx));
@@ -38,11 +50,11 @@ fn convert_zz(
         ExprNode::Int(v) => Ok(PolyZZ::from_i64(nvars, order, v)),
         ExprNode::BigInt(bid) => Ok(PolyZZ::from_ibig(nvars, order, arena.big_int(bid).clone())),
         ExprNode::Add { coeff, terms } => {
-            let mut acc = convert_zz(arena, coeff, gen_map, nvars, order)?;
+            let mut acc = convert_zz(arena, coeff, gen_map, nvars, order, max_terms)?;
             for t in arena.add_terms(terms) {
                 let c = exact_int_coeff(arena, t.coeff)?;
-                let tp = convert_zz(arena, t.term, gen_map, nvars, order)?;
-                acc = acc.add(&tp.scale_ibig(&c));
+                let tp = convert_zz(arena, t.term, gen_map, nvars, order, max_terms)?;
+                acc = acc.add_checked(&tp.scale_ibig(&c), max_terms)?;
             }
             Ok(acc)
         }
@@ -59,7 +71,7 @@ fn convert_zz(
             let c = exact_int_coeff(arena, coeff)?;
             let mut acc = PolyZZ::from_ibig(nvars, order, c);
             for p in arena.pow_terms(comm) {
-                let base_p = convert_zz(arena, p.base, gen_map, nvars, order)?;
+                let base_p = convert_zz(arena, p.base, gen_map, nvars, order, max_terms)?;
                 let Some(e) = num::as_i64(arena, p.exp) else {
                     return Err(PolyError::DomainError("non-integer exponent in PolyZZ".into()));
                 };
@@ -68,12 +80,12 @@ fn convert_zz(
                 }
                 let eu = u32::try_from(e)
                     .map_err(|_| PolyError::DomainError("exponent exceeds u32".into()))?;
-                acc = acc.mul(&base_p.pow(eu));
+                acc = acc.mul_checked(&base_p.pow_checked(eu, max_terms)?, max_terms)?;
             }
             Ok(acc)
         }
         ExprNode::Pow { base, exp } => {
-            let base_p = convert_zz(arena, base, gen_map, nvars, order)?;
+            let base_p = convert_zz(arena, base, gen_map, nvars, order, max_terms)?;
             let Some(e) = num::as_i64(arena, exp) else {
                 return Err(PolyError::DomainError("non-integer exponent in PolyZZ".into()));
             };
@@ -82,7 +94,7 @@ fn convert_zz(
             }
             let eu = u32::try_from(e)
                 .map_err(|_| PolyError::DomainError("exponent exceeds u32".into()))?;
-            Ok(base_p.pow(eu))
+            base_p.pow_checked(eu, max_terms)
         }
         _ => Err(PolyError::DomainError(format!(
             "expression is not a polynomial over ZZ in given generators: {:?}",
@@ -110,7 +122,8 @@ pub fn expr_to_poly_qq(
     for (i, &g) in gens.iter().enumerate() {
         gen_map.insert(g, i);
     }
-    convert_qq(arena, expr, &gen_map, gens.len(), order)
+    let max_terms = arena_max_terms(arena);
+    convert_qq(arena, expr, &gen_map, gens.len(), order, max_terms)
 }
 
 fn convert_qq(
@@ -119,6 +132,7 @@ fn convert_qq(
     gen_map: &FxHashMap<ExprId, usize>,
     nvars: usize,
     order: MonomialOrder,
+    max_terms: Option<usize>,
 ) -> Result<PolyQQ, PolyError> {
     if let Some(&idx) = gen_map.get(&expr) {
         return Ok(PolyQQ::from_zz(PolyZZ::from_var(nvars, order, idx)));
@@ -141,12 +155,12 @@ fn convert_qq(
             arena.big_rat(rid).clone(),
         )),
         ExprNode::Add { coeff, terms } => {
-            let mut acc = convert_qq(arena, coeff, gen_map, nvars, order)?;
+            let mut acc = convert_qq(arena, coeff, gen_map, nvars, order, max_terms)?;
             for t in arena.add_terms(terms) {
                 let c = exact_rat_coeff(arena, t.coeff)?;
                 let cp = PolyQQ::from_rbig(nvars, order, c);
-                let tp = convert_qq(arena, t.term, gen_map, nvars, order)?;
-                acc = acc.add(&tp.mul(&cp));
+                let tp = convert_qq(arena, t.term, gen_map, nvars, order, max_terms)?;
+                acc = acc.add_checked(&tp.mul_checked(&cp, max_terms)?, max_terms)?;
             }
             Ok(acc)
         }
@@ -163,7 +177,7 @@ fn convert_qq(
             let c = exact_rat_coeff(arena, coeff)?;
             let mut acc = PolyQQ::from_rbig(nvars, order, c);
             for p in arena.pow_terms(comm) {
-                let base_p = convert_qq(arena, p.base, gen_map, nvars, order)?;
+                let base_p = convert_qq(arena, p.base, gen_map, nvars, order, max_terms)?;
                 let Some(e) = num::as_i64(arena, p.exp) else {
                     return Err(PolyError::DomainError("non-integer exponent in PolyQQ".into()));
                 };
@@ -172,12 +186,12 @@ fn convert_qq(
                 }
                 let eu = u32::try_from(e)
                     .map_err(|_| PolyError::DomainError("exponent exceeds u32".into()))?;
-                acc = acc.mul(&base_p.pow(eu));
+                acc = acc.mul_checked(&base_p.pow_checked(eu, max_terms)?, max_terms)?;
             }
             Ok(acc)
         }
         ExprNode::Pow { base, exp } => {
-            let base_p = convert_qq(arena, base, gen_map, nvars, order)?;
+            let base_p = convert_qq(arena, base, gen_map, nvars, order, max_terms)?;
             let Some(e) = num::as_i64(arena, exp) else {
                 return Err(PolyError::DomainError("non-integer exponent in PolyQQ".into()));
             };
@@ -186,7 +200,7 @@ fn convert_qq(
             }
             let eu = u32::try_from(e)
                 .map_err(|_| PolyError::DomainError("exponent exceeds u32".into()))?;
-            Ok(base_p.pow(eu))
+            base_p.pow_checked(eu, max_terms)
         }
         _ => Err(PolyError::DomainError(format!(
             "expression is not a polynomial over QQ in given generators: {:?}",
