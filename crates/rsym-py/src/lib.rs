@@ -1404,6 +1404,97 @@ impl Context {
             .map_err(map_arena_err)?;
         Ok(CompiledExpr { inner: compiled })
     }
+
+    /// Univariate polynomial GCD over `ZZ[x]` or `QQ[x]` (Phase 2A).
+    fn gcd(&self, a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        let a_op = extract_py_operand(&self.inner, a)?;
+        let b_op = extract_py_operand(&self.inner, b)?;
+        let mut guard = self.inner.lock_state();
+        let aid = intern_operand(&mut guard, a_op).map_err(map_arena_err)?;
+        let bid = intern_operand(&mut guard, b_op).map_err(map_arena_err)?;
+        let res = rsym_polys::expr_gcd(&mut guard.arena, aid, bid).map_err(map_poly_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    /// Univariate square-free decomposition matching `sympy.sqf_list`.
+    fn sqf_list(&self, expr: &Expr) -> PyResult<(Expr, Vec<(Expr, u32)>)> {
+        ensure_same_ctx(&self.inner, &expr.ctx)?;
+        let mut guard = self.inner.lock_state();
+        let root = guard.get_root(expr.slot);
+        let (c_id, list) = rsym_polys::expr_sqf_list(&mut guard.arena, root).map_err(map_poly_err)?;
+        let c_slot = guard.alloc_root(c_id, &self.inner.pending_frees);
+        let mut out = Vec::with_capacity(list.len());
+        for (fid, mult) in list {
+            let f_slot = guard.alloc_root(fid, &self.inner.pending_frees);
+            out.push((
+                Expr {
+                    ctx: Arc::clone(&self.inner),
+                    slot: f_slot,
+                },
+                mult,
+            ));
+        }
+        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        drop(guard);
+        Ok((
+            Expr {
+                ctx: Arc::clone(&self.inner),
+                slot: c_slot,
+            },
+            out,
+        ))
+    }
+
+    /// Complete univariate irreducible factorization matching `sympy.factor_list`.
+    fn factor_list(&self, expr: &Expr) -> PyResult<(Expr, Vec<(Expr, u32)>)> {
+        ensure_same_ctx(&self.inner, &expr.ctx)?;
+        let mut guard = self.inner.lock_state();
+        let root = guard.get_root(expr.slot);
+        let (c_id, list) =
+            rsym_polys::expr_factor_list(&mut guard.arena, root).map_err(map_poly_err)?;
+        let c_slot = guard.alloc_root(c_id, &self.inner.pending_frees);
+        let mut out = Vec::with_capacity(list.len());
+        for (fid, mult) in list {
+            let f_slot = guard.alloc_root(fid, &self.inner.pending_frees);
+            out.push((
+                Expr {
+                    ctx: Arc::clone(&self.inner),
+                    slot: f_slot,
+                },
+                mult,
+            ));
+        }
+        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        drop(guard);
+        Ok((
+            Expr {
+                ctx: Arc::clone(&self.inner),
+                slot: c_slot,
+            },
+            out,
+        ))
+    }
+
+    /// Complete univariate factorization returning a factored `Expr` matching `sympy.factor`.
+    fn factor(&self, expr: &Expr) -> PyResult<Expr> {
+        ensure_same_ctx(&self.inner, &expr.ctx)?;
+        let mut guard = self.inner.lock_state();
+        let root = guard.get_root(expr.slot);
+        let res = rsym_polys::expr_factor(&mut guard.arena, root).map_err(map_poly_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
 }
 
 /// Root-handle wrapper around a hash-consed [`ExprId`] in a [`Context`].
@@ -1538,6 +1629,27 @@ impl Expr {
             inner: Arc::clone(&self.ctx),
         }
         .compile(self, vars)
+    }
+
+    fn sqf_list(&self) -> PyResult<(Expr, Vec<(Expr, u32)>)> {
+        Context {
+            inner: Arc::clone(&self.ctx),
+        }
+        .sqf_list(self)
+    }
+
+    fn factor_list(&self) -> PyResult<(Expr, Vec<(Expr, u32)>)> {
+        Context {
+            inner: Arc::clone(&self.ctx),
+        }
+        .factor_list(self)
+    }
+
+    fn factor(&self) -> PyResult<Expr> {
+        Context {
+            inner: Arc::clone(&self.ctx),
+        }
+        .factor(self)
     }
 
     fn __str__(&self) -> String {
@@ -1887,6 +1999,9 @@ fn map_poly_err(err: rsym_polys::PolyError) -> PyErr {
             PyZeroDivisionError::new_err("polynomial division by zero")
         }
         rsym_polys::PolyError::DomainError(msg) => PyValueError::new_err(msg),
+        rsym_polys::PolyError::BudgetExceeded { limit } => {
+            PyMemoryError::new_err(format!("polynomial work budget exceeded (limit: {limit})"))
+        }
         rsym_polys::PolyError::Arena(e) => map_arena_err(e),
     }
 }
@@ -2301,6 +2416,34 @@ impl CompiledExpr {
 fn compile(expr: &Expr, vars: &Bound<'_, PyAny>) -> PyResult<CompiledExpr> {
     expr.compile(vars)
 }
+#[pyfunction]
+fn gcd(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    if let Ok(ae) = a.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&ae.borrow().ctx),
+        }
+        .gcd(a, b);
+    }
+    if let Ok(be) = b.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&be.borrow().ctx),
+        }
+        .gcd(a, b);
+    }
+    default_context().gcd(a, b)
+}
+#[pyfunction]
+fn sqf_list(expr: &Expr) -> PyResult<(Expr, Vec<(Expr, u32)>)> {
+    expr.sqf_list()
+}
+#[pyfunction]
+fn factor_list(expr: &Expr) -> PyResult<(Expr, Vec<(Expr, u32)>)> {
+    expr.factor_list()
+}
+#[pyfunction]
+fn factor(expr: &Expr) -> PyResult<Expr> {
+    expr.factor()
+}
 
 #[pyfunction]
 #[pyo3(signature = (expr, var, n = 1))]
@@ -2380,6 +2523,10 @@ fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(expand, m)?)?;
     m.add_function(wrap_pyfunction!(compile, m)?)?;
+    m.add_function(wrap_pyfunction!(gcd, m)?)?;
+    m.add_function(wrap_pyfunction!(sqf_list, m)?)?;
+    m.add_function(wrap_pyfunction!(factor_list, m)?)?;
+    m.add_function(wrap_pyfunction!(factor, m)?)?;
     m.add_function(wrap_pyfunction!(py_poly, m)?)?;
     m.add_function(wrap_pyfunction!(expr_node_size, m)?)?;
     m.add_function(wrap_pyfunction!(expr_meta_size, m)?)?;
