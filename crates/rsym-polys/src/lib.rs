@@ -12,6 +12,7 @@ pub mod bridge;
 pub mod dup;
 pub mod error;
 pub mod expand;
+pub mod groebner;
 pub mod monomial;
 pub mod multi;
 pub mod noncomm;
@@ -22,6 +23,10 @@ pub use bridge::{expr_to_poly_qq, expr_to_poly_zz, poly_qq_to_expr, poly_zz_to_e
 pub use dup::{DupFp, DupQQ, DupZZ};
 pub use error::PolyError;
 pub use expand::expand;
+pub use groebner::{
+    DEFAULT_GROEBNER_MAX_BASIS, DEFAULT_GROEBNER_MAX_STEPS, GroebnerConfig, expr_groebner,
+    expr_reduced, groebner_basis, poly_reduced,
+};
 pub use monomial::{MonomialOrder, MonomialStorage, PackingKind};
 pub use multi::{
     expr_apart, expr_cancel, expr_factor, expr_factor_list, expr_gcd, expr_lcm, expr_sqf_list,

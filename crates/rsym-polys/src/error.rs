@@ -17,7 +17,7 @@ impl fmt::Display for PolyError {
             PolyError::DivisionByZero => write!(f, "polynomial division by zero"),
             PolyError::DomainError(msg) => write!(f, "polynomial domain error: {msg}"),
             PolyError::BudgetExceeded { limit } => {
-                write!(f, "polynomial factorization work budget exceeded (limit: {limit})")
+                write!(f, "polynomial work budget exceeded (limit: {limit})")
             }
             PolyError::Arena(e) => write!(f, "{e}"),
         }

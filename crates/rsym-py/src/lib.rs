@@ -1562,6 +1562,272 @@ impl Context {
             slot,
         })
     }
+
+    /// Computes the unique reduced monic Gröbner basis over `QQ` (matching `sympy.groebner`).
+    #[pyo3(signature = (polys, *gens, order = "grevlex", max_steps = rsym_polys::DEFAULT_GROEBNER_MAX_STEPS, max_basis = rsym_polys::DEFAULT_GROEBNER_MAX_BASIS))]
+    fn groebner(
+        &self,
+        polys: &Bound<'_, PyAny>,
+        gens: &Bound<'_, PyTuple>,
+        order: &str,
+        max_steps: usize,
+        max_basis: usize,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let py = polys.py();
+        let ord = rsym_polys::MonomialOrder::parse(order).ok_or_else(|| {
+            PyValueError::new_err(format!("unknown monomial order: {order:?}"))
+        })?;
+        let config = rsym_polys::GroebnerConfig {
+            max_steps,
+            max_basis,
+        };
+        let items: Vec<Bound<'_, PyAny>> = polys.try_iter()?.collect::<PyResult<_>>()?;
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Fast path: `list[Poly]` -> returns `list[Poly]` over `QQ`.
+        if items.iter().all(|it| it.is_instance_of::<Poly>()).then_some(()).is_some() {
+            let mut qq_polys = Vec::with_capacity(items.len());
+            let first_poly = items[0].cast::<Poly>()?;
+            ensure_same_ctx(&self.inner, &first_poly.borrow().ctx)?;
+            let ref_gen_slots: Vec<u32> = first_poly.borrow().clone_gen_slots();
+            let first_order = match &first_poly.borrow().inner {
+                PolyInner::ZZ(p) => p.order,
+                PolyInner::QQ(p) => p.order(),
+            };
+            let ref_ids: Vec<ExprId> = {
+                let guard = self.inner.lock_state();
+                ref_gen_slots.iter().map(|&s| guard.get_root(s)).collect()
+            };
+            for it in &items {
+                let p_ref = it.cast::<Poly>()?.borrow();
+                ensure_same_ctx(&self.inner, &p_ref.ctx)?;
+                let g_ids: Vec<ExprId> = {
+                    let guard = self.inner.lock_state();
+                    p_ref.gen_slots.iter().map(|&s| guard.get_root(s)).collect()
+                };
+                if g_ids != ref_ids {
+                    return Err(PyValueError::new_err(
+                        "all Poly inputs to groebner() must share identical generators",
+                    ));
+                }
+                let p_order = match &p_ref.inner {
+                    PolyInner::ZZ(p) => p.order,
+                    PolyInner::QQ(p) => p.order(),
+                };
+                if p_order != first_order {
+                    return Err(PyValueError::new_err(
+                        "all Poly inputs to groebner() must share the same monomial order",
+                    ));
+                }
+                qq_polys.push(match &p_ref.inner {
+                    PolyInner::ZZ(p) => rsym_polys::PolyQQ::from_zz(p.clone()),
+                    PolyInner::QQ(p) => p.clone(),
+                });
+            }
+            // Compute lock-free!
+            let basis = rsym_polys::groebner_basis(&qq_polys, config).map_err(map_poly_err)?;
+            let mut out = Vec::with_capacity(basis.len());
+            let mut guard = self.inner.lock_state();
+            for b in basis {
+                let mut slots = Vec::with_capacity(ref_ids.len());
+                for &gid in &ref_ids {
+                    slots.push(guard.alloc_root(gid, &self.inner.pending_frees));
+                }
+                drop(guard);
+                out.push(
+                    Py::new(
+                        py,
+                        Poly {
+                            ctx: Arc::clone(&self.inner),
+                            gen_slots: slots,
+                            inner: PolyInner::QQ(b),
+                        },
+                    )?
+                    .into_any(),
+                );
+                guard = self.inner.lock_state();
+            }
+            drop(guard);
+            // Release temporary ref_gen_slots
+            for s in ref_gen_slots {
+                self.inner.enqueue_free(s);
+            }
+            return Ok(out);
+        }
+
+        // General `Expr` / `int` path: convert to `PolyQQ` under lock, compute lock-free, convert back.
+        let gen_slots = extract_gens_arg(&self.inner, gens)?;
+        let ops: Vec<PyOperand> = items
+            .iter()
+            .map(|it| extract_py_operand(&self.inner, it))
+            .collect::<PyResult<_>>()?;
+        let (qq_polys, gen_ids) = {
+            let mut guard = self.inner.lock_state();
+            let mut ids = Vec::with_capacity(ops.len());
+            for op in ops {
+                ids.push(intern_operand(&mut guard, op).map_err(map_arena_err)?);
+            }
+            let gen_ids: Vec<ExprId> = if gen_slots.is_empty() {
+                let mut auto_gens = collect_expr_gens_py(&guard.arena, &ids).map_err(map_poly_err)?;
+                auto_gens.sort_by_key(|&id| guard.arena.display_expr(id));
+                auto_gens
+            } else {
+                gen_slots.iter().map(|&s| guard.get_root(s)).collect()
+            };
+            if gen_ids.is_empty() {
+                let mut has_nonzero = false;
+                for &id in &ids {
+                    let pq = rsym_polys::expr_to_poly_qq(&mut guard.arena, id, &[], ord)
+                        .map_err(map_poly_err)?;
+                    if !pq.is_zero() {
+                        has_nonzero = true;
+                        break;
+                    }
+                }
+                if has_nonzero {
+                    let one = guard.arena.intern_int(1).map_err(map_arena_err)?;
+                    let slot = guard.alloc_root(one, &self.inner.pending_frees);
+                    drop(guard);
+                    for s in gen_slots {
+                        self.inner.enqueue_free(s);
+                    }
+                    return Ok(vec![
+                        Py::new(
+                            py,
+                            Expr {
+                                ctx: Arc::clone(&self.inner),
+                                slot,
+                            },
+                        )?
+                        .into_any(),
+                    ]);
+                }
+                drop(guard);
+                for s in gen_slots {
+                    self.inner.enqueue_free(s);
+                }
+                return Ok(Vec::new());
+            }
+            let mut qq_polys = Vec::with_capacity(ids.len());
+            for &id in &ids {
+                qq_polys.push(
+                    rsym_polys::expr_to_poly_qq(&mut guard.arena, id, &gen_ids, ord)
+                        .map_err(map_poly_err)?,
+                );
+            }
+            (qq_polys, gen_ids)
+        };
+        for s in gen_slots {
+            self.inner.enqueue_free(s);
+        }
+
+        // Compute Gröbner basis completely lock-free!
+        let basis = rsym_polys::groebner_basis(&qq_polys, config).map_err(map_poly_err)?;
+
+        let mut out = Vec::with_capacity(basis.len());
+        let mut guard = self.inner.lock_state();
+        for b in &basis {
+            let eid =
+                rsym_polys::poly_qq_to_expr(&mut guard.arena, b, &gen_ids).map_err(map_arena_err)?;
+            let slot = guard.alloc_root(eid, &self.inner.pending_frees);
+            out.push(
+                Py::new(
+                    py,
+                    Expr {
+                        ctx: Arc::clone(&self.inner),
+                        slot,
+                    },
+                )?
+                .into_any(),
+            );
+        }
+        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        drop(guard);
+        Ok(out)
+    }
+
+    /// Computes multivariate division `(quotients, remainder)` matching `sympy.reduced`.
+    #[pyo3(signature = (f, divisors, *gens, order = "grevlex"))]
+    fn reduced(
+        &self,
+        f: &Bound<'_, PyAny>,
+        divisors: &Bound<'_, PyAny>,
+        gens: &Bound<'_, PyTuple>,
+        order: &str,
+    ) -> PyResult<(Vec<Expr>, Expr)> {
+        let ord = rsym_polys::MonomialOrder::parse(order).ok_or_else(|| {
+            PyValueError::new_err(format!("unknown monomial order: {order:?}"))
+        })?;
+        let f_op = extract_py_operand(&self.inner, f)?;
+        let div_items: Vec<Bound<'_, PyAny>> = divisors.try_iter()?.collect::<PyResult<_>>()?;
+        let div_ops: Vec<PyOperand> = div_items
+            .iter()
+            .map(|it| extract_py_operand(&self.inner, it))
+            .collect::<PyResult<_>>()?;
+        let gen_slots = extract_gens_arg(&self.inner, gens)?;
+
+        let (pf, pd, gen_ids) = {
+            let mut guard = self.inner.lock_state();
+            let fid = intern_operand(&mut guard, f_op).map_err(map_arena_err)?;
+            let mut dids = Vec::with_capacity(div_ops.len());
+            for op in div_ops {
+                dids.push(intern_operand(&mut guard, op).map_err(map_arena_err)?);
+            }
+            let gen_ids: Vec<ExprId> = if gen_slots.is_empty() {
+                let mut all = Vec::with_capacity(dids.len() + 1);
+                all.push(fid);
+                all.extend_from_slice(&dids);
+                let mut auto_gens =
+                    collect_expr_gens_py(&guard.arena, &all).map_err(map_poly_err)?;
+                auto_gens.sort_by_key(|&id| guard.arena.display_expr(id));
+                auto_gens
+            } else {
+                gen_slots.iter().map(|&s| guard.get_root(s)).collect()
+            };
+            let pf = rsym_polys::expr_to_poly_qq(&mut guard.arena, fid, &gen_ids, ord)
+                .map_err(map_poly_err)?;
+            let mut pd = Vec::with_capacity(dids.len());
+            for &did in &dids {
+                pd.push(
+                    rsym_polys::expr_to_poly_qq(&mut guard.arena, did, &gen_ids, ord)
+                        .map_err(map_poly_err)?,
+                );
+            }
+            (pf, pd, gen_ids)
+        };
+        for s in gen_slots {
+            self.inner.enqueue_free(s);
+        }
+
+        // Compute lock-free!
+        let (qs, r) = rsym_polys::poly_reduced(&pf, &pd).map_err(map_poly_err)?;
+
+        let mut guard = self.inner.lock_state();
+        let mut q_exprs = Vec::with_capacity(qs.len());
+        for q in &qs {
+            let eid =
+                rsym_polys::poly_qq_to_expr(&mut guard.arena, q, &gen_ids).map_err(map_arena_err)?;
+            let slot = guard.alloc_root(eid, &self.inner.pending_frees);
+            q_exprs.push(Expr {
+                ctx: Arc::clone(&self.inner),
+                slot,
+            });
+        }
+        let r_id =
+            rsym_polys::poly_qq_to_expr(&mut guard.arena, &r, &gen_ids).map_err(map_arena_err)?;
+        let r_slot = guard.alloc_root(r_id, &self.inner.pending_frees);
+        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        drop(guard);
+        Ok((
+            q_exprs,
+            Expr {
+                ctx: Arc::clone(&self.inner),
+                slot: r_slot,
+            },
+        ))
+    }
 }
 
 /// Root-handle wrapper around a hash-consed [`ExprId`] in a [`Context`].
@@ -2095,6 +2361,121 @@ fn map_poly_err(err: rsym_polys::PolyError) -> PyErr {
     }
 }
 
+fn extract_gens_arg(ctx: &Arc<SharedContext>, gens: &Bound<'_, PyTuple>) -> PyResult<Vec<u32>> {
+    if gens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let items: Vec<Bound<'_, PyAny>> = if gens.len() == 1 {
+        let first = gens.get_item(0)?;
+        if first.is_instance_of::<Expr>() {
+            vec![first]
+        } else {
+            first.try_iter()?.collect::<PyResult<_>>()?
+        }
+    } else {
+        gens.iter().collect()
+    };
+    let mut slots = Vec::with_capacity(items.len());
+    let mut guard = ctx.lock_state();
+    for item in items {
+        let e = item.cast::<Expr>()?;
+        ensure_same_ctx(ctx, &e.borrow().ctx)?;
+        let id = guard.get_root(e.borrow().slot);
+        slots.push(guard.alloc_root(id, &ctx.pending_frees));
+    }
+    Ok(slots)
+}
+
+fn collect_expr_gens_py(arena: &Arena, exprs: &[ExprId]) -> Result<Vec<ExprId>, rsym_polys::PolyError> {
+    let mut gens = Vec::new();
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut visited = rustc_hash::FxHashSet::default();
+    let mut stack = exprs.to_vec();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match *arena.node(id) {
+            ExprNode::Int(_)
+            | ExprNode::BigInt(_)
+            | ExprNode::Rat { .. }
+            | ExprNode::BigRat(_) => {}
+            ExprNode::Float64(_) => {
+                return Err(rsym_polys::PolyError::DomainError(
+                    "floating-point coefficients are not supported in exact polynomial ops".into(),
+                ));
+            }
+            ExprNode::Const(c) => {
+                if c.is_nonfinite() {
+                    return Err(rsym_polys::PolyError::DomainError(
+                        "non-finite constants are not supported in polynomial ops".into(),
+                    ));
+                }
+                if seen.insert(id) {
+                    gens.push(id);
+                }
+            }
+            ExprNode::Symbol(_) => {
+                if !arena.is_commutative(id) {
+                    return Err(rsym_polys::PolyError::DomainError(
+                        "non-commutative symbols are not supported in groebner/reduced".into(),
+                    ));
+                }
+                if seen.insert(id) {
+                    gens.push(id);
+                }
+            }
+            ExprNode::UnaryFn { .. } | ExprNode::NaryFn { .. } => {
+                if seen.insert(id) {
+                    gens.push(id);
+                }
+            }
+            ExprNode::Add { coeff, terms } => {
+                stack.push(coeff);
+                for t in arena.add_terms(terms) {
+                    stack.push(t.coeff);
+                    stack.push(t.term);
+                }
+            }
+            ExprNode::Mul {
+                coeff,
+                comm,
+                noncomm,
+            } => {
+                if !noncomm.is_empty() {
+                    return Err(rsym_polys::PolyError::DomainError(
+                        "non-commutative product not supported in groebner/reduced".into(),
+                    ));
+                }
+                stack.push(coeff);
+                for p in arena.pow_terms(comm) {
+                    if let Some(e) = num::as_i64(arena, p.exp)
+                        && e >= 0
+                    {
+                        stack.push(p.base);
+                    } else {
+                        return Err(rsym_polys::PolyError::DomainError(
+                            "negative or non-integer exponent in polynomial op".into(),
+                        ));
+                    }
+                }
+            }
+            ExprNode::Pow { base, exp } => {
+                if let Some(e) = num::as_i64(arena, exp)
+                    && e >= 0
+                {
+                    stack.push(base);
+                } else {
+                    return Err(rsym_polys::PolyError::DomainError(
+                        "negative or non-integer exponent in polynomial op".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(gens)
+}
+
 #[derive(Clone)]
 enum PolyInner {
     ZZ(rsym_polys::PolyZZ),
@@ -2322,6 +2703,69 @@ impl Poly {
             gen_slots: self.clone_gen_slots(),
             inner,
         }))
+    }
+
+    fn reduced(&self, divisors: &Bound<'_, PyAny>) -> PyResult<(Vec<Poly>, Poly)> {
+        let items: Vec<Bound<'_, PyAny>> = divisors.try_iter()?.collect::<PyResult<_>>()?;
+        let self_qq = match &self.inner {
+            PolyInner::ZZ(p) => rsym_polys::PolyQQ::from_zz(p.clone()),
+            PolyInner::QQ(p) => p.clone(),
+        };
+        let mut div_qq = Vec::with_capacity(items.len());
+        for it in &items {
+            let d = it.cast::<Poly>()?;
+            self.check_compat_gens_order(&d.borrow())?;
+            div_qq.push(match &d.borrow().inner {
+                PolyInner::ZZ(p) => rsym_polys::PolyQQ::from_zz(p.clone()),
+                PolyInner::QQ(p) => p.clone(),
+            });
+        }
+        let (qs, r) = rsym_polys::poly_reduced(&self_qq, &div_qq).map_err(map_poly_err)?;
+        let q_polys = qs
+            .into_iter()
+            .map(|q| Poly {
+                ctx: Arc::clone(&self.ctx),
+                gen_slots: self.clone_gen_slots(),
+                inner: PolyInner::QQ(q),
+            })
+            .collect();
+        Ok((
+            q_polys,
+            Poly {
+                ctx: Arc::clone(&self.ctx),
+                gen_slots: self.clone_gen_slots(),
+                inner: PolyInner::QQ(r),
+            },
+        ))
+    }
+}
+
+impl Poly {
+    fn check_compat_gens_order(&self, other: &Poly) -> PyResult<()> {
+        ensure_same_ctx(&self.ctx, &other.ctx)?;
+        let guard = self.ctx.lock_state();
+        let g1: Vec<ExprId> = self.gen_slots.iter().map(|&s| guard.get_root(s)).collect();
+        let g2: Vec<ExprId> = other.gen_slots.iter().map(|&s| guard.get_root(s)).collect();
+        drop(guard);
+        if g1 != g2 {
+            return Err(PyValueError::new_err(
+                "polynomials must share identical generator lists",
+            ));
+        }
+        let o1 = match &self.inner {
+            PolyInner::ZZ(p) => p.order,
+            PolyInner::QQ(p) => p.order(),
+        };
+        let o2 = match &other.inner {
+            PolyInner::ZZ(p) => p.order,
+            PolyInner::QQ(p) => p.order(),
+        };
+        if o1 != o2 {
+            return Err(PyValueError::new_err(
+                "polynomials must share the same monomial order",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -2562,6 +3006,69 @@ fn together(expr: &Expr) -> PyResult<Expr> {
 fn apart(expr: &Expr, var: Option<&Expr>) -> PyResult<Expr> {
     expr.apart(var)
 }
+#[pyfunction]
+#[pyo3(signature = (polys, *gens, order = "grevlex", max_steps = rsym_polys::DEFAULT_GROEBNER_MAX_STEPS, max_basis = rsym_polys::DEFAULT_GROEBNER_MAX_BASIS))]
+fn groebner(
+    polys: &Bound<'_, PyAny>,
+    gens: &Bound<'_, PyTuple>,
+    order: &str,
+    max_steps: usize,
+    max_basis: usize,
+) -> PyResult<Vec<Py<PyAny>>> {
+    let ctx = infer_ctx_from_seq_or_gens(polys, gens).unwrap_or_else(default_context);
+    ctx.groebner(polys, gens, order, max_steps, max_basis)
+}
+#[pyfunction]
+#[pyo3(signature = (f, divisors, *gens, order = "grevlex"))]
+fn reduced(
+    f: &Bound<'_, PyAny>,
+    divisors: &Bound<'_, PyAny>,
+    gens: &Bound<'_, PyTuple>,
+    order: &str,
+) -> PyResult<(Vec<Expr>, Expr)> {
+    let ctx = if let Ok(fe) = f.cast::<Expr>() {
+        Context {
+            inner: Arc::clone(&fe.borrow().ctx),
+        }
+    } else {
+        infer_ctx_from_seq_or_gens(divisors, gens).unwrap_or_else(default_context)
+    };
+    ctx.reduced(f, divisors, gens, order)
+}
+
+fn infer_ctx_from_seq_or_gens(seq: &Bound<'_, PyAny>, gens: &Bound<'_, PyTuple>) -> Option<Context> {
+    if let Ok(mut it) = seq.try_iter() {
+        while let Some(Ok(item)) = it.next() {
+            if let Ok(e) = item.cast::<Expr>() {
+                return Some(Context {
+                    inner: Arc::clone(&e.borrow().ctx),
+                });
+            }
+            if let Ok(p) = item.cast::<Poly>() {
+                return Some(Context {
+                    inner: Arc::clone(&p.borrow().ctx),
+                });
+            }
+        }
+    }
+    if let Ok(first) = gens.get_item(0) {
+        if let Ok(e) = first.cast::<Expr>() {
+            return Some(Context {
+                inner: Arc::clone(&e.borrow().ctx),
+            });
+        }
+        if let Ok(mut it) = first.try_iter() {
+            while let Some(Ok(item)) = it.next() {
+                if let Ok(e) = item.cast::<Expr>() {
+                    return Some(Context {
+                        inner: Arc::clone(&e.borrow().ctx),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
 
 #[pyfunction]
 #[pyo3(signature = (expr, var, n = 1))]
@@ -2649,6 +3156,8 @@ fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cancel, m)?)?;
     m.add_function(wrap_pyfunction!(together, m)?)?;
     m.add_function(wrap_pyfunction!(apart, m)?)?;
+    m.add_function(wrap_pyfunction!(groebner, m)?)?;
+    m.add_function(wrap_pyfunction!(reduced, m)?)?;
     m.add_function(wrap_pyfunction!(py_poly, m)?)?;
     m.add_function(wrap_pyfunction!(expr_node_size, m)?)?;
     m.add_function(wrap_pyfunction!(expr_meta_size, m)?)?;

@@ -141,7 +141,7 @@ fn split_int_multiple(arena: &mut Arena, id: ExprId) -> Option<(i64, ExprId)> {
 
 /// Collects opaque polynomial generators (symbols, `I`, transcendental functions like
 /// `sin(x)`, `exp(x)`, `log(x)`, etc.) across all `exprs`.
-fn collect_poly_gens(arena: &Arena, exprs: &[ExprId]) -> Result<Vec<ExprId>, PolyError> {
+pub(crate) fn collect_poly_gens(arena: &Arena, exprs: &[ExprId]) -> Result<Vec<ExprId>, PolyError> {
     let mut gens = Vec::new();
     let mut seen = FxHashSet::default();
     let mut visited = FxHashSet::default();
