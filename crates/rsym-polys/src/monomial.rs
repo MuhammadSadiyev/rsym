@@ -101,56 +101,62 @@ pub fn common_packing(
     }
 }
 
-// --- Guard-bit helpers ---
+// --- Branchless XOR-key ordering & guard-bit helpers ---
+
+#[inline]
+pub const fn grevlex_xor_u64_8(order: MonomialOrder) -> u64 {
+    match order {
+        MonomialOrder::Lex | MonomialOrder::Grlex => 0,
+        MonomialOrder::Grevlex => 0x00FF_FFFF_FFFF_FFFF,
+    }
+}
+
+#[inline]
+pub const fn grevlex_xor_u64_16(order: MonomialOrder) -> u64 {
+    match order {
+        MonomialOrder::Lex | MonomialOrder::Grlex => 0,
+        MonomialOrder::Grevlex => 0x0000_FFFF_FFFF_FFFF,
+    }
+}
+
+#[inline]
+pub const fn grevlex_xor_u128_8(order: MonomialOrder) -> u128 {
+    match order {
+        MonomialOrder::Lex | MonomialOrder::Grlex => 0,
+        MonomialOrder::Grevlex => (1u128 << 120) - 1,
+    }
+}
+
+#[inline]
+pub const fn grevlex_xor_u128_16(order: MonomialOrder) -> u128 {
+    match order {
+        MonomialOrder::Lex | MonomialOrder::Grlex => 0,
+        MonomialOrder::Grevlex => (1u128 << 112) - 1,
+    }
+}
 
 #[inline]
 pub fn cmp_u64_8(a: u64, b: u64, order: MonomialOrder) -> Ordering {
-    match order {
-        MonomialOrder::Lex | MonomialOrder::Grlex => a.cmp(&b),
-        MonomialOrder::Grevlex => {
-            let ta = a >> 56;
-            let tb = b >> 56;
-            ta.cmp(&tb).then_with(|| (!(a & 0x00FF_FFFF_FFFF_FFFF)).cmp(&(!(b & 0x00FF_FFFF_FFFF_FFFF))))
-        }
-    }
+    let m = grevlex_xor_u64_8(order);
+    (a ^ m).cmp(&(b ^ m))
 }
 
 #[inline]
 pub fn cmp_u64_16(a: u64, b: u64, order: MonomialOrder) -> Ordering {
-    match order {
-        MonomialOrder::Lex | MonomialOrder::Grlex => a.cmp(&b),
-        MonomialOrder::Grevlex => {
-            let ta = a >> 48;
-            let tb = b >> 48;
-            ta.cmp(&tb).then_with(|| (!(a & 0x0000_FFFF_FFFF_FFFF)).cmp(&(!(b & 0x0000_FFFF_FFFF_FFFF))))
-        }
-    }
+    let m = grevlex_xor_u64_16(order);
+    (a ^ m).cmp(&(b ^ m))
 }
 
 #[inline]
 pub fn cmp_u128_8(a: u128, b: u128, order: MonomialOrder) -> Ordering {
-    match order {
-        MonomialOrder::Lex | MonomialOrder::Grlex => a.cmp(&b),
-        MonomialOrder::Grevlex => {
-            let mask: u128 = (1u128 << 120) - 1;
-            let ta = a >> 120;
-            let tb = b >> 120;
-            ta.cmp(&tb).then_with(|| (!(a & mask)).cmp(&(!(b & mask))))
-        }
-    }
+    let m = grevlex_xor_u128_8(order);
+    (a ^ m).cmp(&(b ^ m))
 }
 
 #[inline]
 pub fn cmp_u128_16(a: u128, b: u128, order: MonomialOrder) -> Ordering {
-    match order {
-        MonomialOrder::Lex | MonomialOrder::Grlex => a.cmp(&b),
-        MonomialOrder::Grevlex => {
-            let mask: u128 = (1u128 << 112) - 1;
-            let ta = a >> 112;
-            let tb = b >> 112;
-            ta.cmp(&tb).then_with(|| (!(a & mask)).cmp(&(!(b & mask))))
-        }
-    }
+    let m = grevlex_xor_u128_16(order);
+    (a ^ m).cmp(&(b ^ m))
 }
 
 #[inline]
@@ -481,16 +487,90 @@ impl MonomialStorage {
     }
 
     pub fn max_total_deg(&self, nvars: usize, order: MonomialOrder) -> u64 {
-        let mut max_d = 0u64;
-        let mut tmp = vec![0u32; nvars];
-        for i in 0..self.len() {
-            self.unpack_into(i, nvars, order, &mut tmp);
-            let d: u64 = tmp.iter().map(|&e| e as u64).sum();
-            if d > max_d {
-                max_d = d;
+        // O(1) zero-allocation fast path for degree-leading packed orders!
+        if order != MonomialOrder::Lex {
+            return match self {
+                MonomialStorage::PackedU64_8(v) => v.first().map_or(0, |&w| w >> 56),
+                MonomialStorage::PackedU64_16(v) => v.first().map_or(0, |&w| w >> 48),
+                MonomialStorage::PackedU128_8(v) => v.first().map_or(0, |&w| (w >> 120) as u64),
+                MonomialStorage::PackedU128_16(v) => v.first().map_or(0, |&w| (w >> 112) as u64),
+                MonomialStorage::Flat { stride, data } => {
+                    let mut max_d = 0u64;
+                    for chunk in data.chunks_exact(*stride) {
+                        let d: u64 = chunk[..nvars].iter().map(|&e| e as u64).sum();
+                        if d > max_d {
+                            max_d = d;
+                        }
+                    }
+                    max_d
+                }
+            };
+        }
+        // Zero-allocation lane-sum loop for packed Lex orders.
+        match self {
+            MonomialStorage::PackedU64_8(v) => {
+                let mut max_d = 0u64;
+                for &w in v {
+                    let mut d = 0u64;
+                    for i in 0..nvars {
+                        d += (w >> ((7 - i) * 8)) & 0x7F;
+                    }
+                    if d > max_d {
+                        max_d = d;
+                    }
+                }
+                max_d
+            }
+            MonomialStorage::PackedU64_16(v) => {
+                let mut max_d = 0u64;
+                for &w in v {
+                    let mut d = 0u64;
+                    for i in 0..nvars {
+                        d += (w >> ((3 - i) * 16)) & 0x7FFF;
+                    }
+                    if d > max_d {
+                        max_d = d;
+                    }
+                }
+                max_d
+            }
+            MonomialStorage::PackedU128_8(v) => {
+                let mut max_d = 0u64;
+                for &w in v {
+                    let mut d = 0u64;
+                    for i in 0..nvars {
+                        d += ((w >> ((15 - i) * 8)) & 0x7F) as u64;
+                    }
+                    if d > max_d {
+                        max_d = d;
+                    }
+                }
+                max_d
+            }
+            MonomialStorage::PackedU128_16(v) => {
+                let mut max_d = 0u64;
+                for &w in v {
+                    let mut d = 0u64;
+                    for i in 0..nvars {
+                        d += ((w >> ((7 - i) * 16)) & 0x7FFF) as u64;
+                    }
+                    if d > max_d {
+                        max_d = d;
+                    }
+                }
+                max_d
+            }
+            MonomialStorage::Flat { stride, data } => {
+                let mut max_d = 0u64;
+                for chunk in data.chunks_exact(*stride) {
+                    let d: u64 = chunk[..nvars].iter().map(|&e| e as u64).sum();
+                    if d > max_d {
+                        max_d = d;
+                    }
+                }
+                max_d
             }
         }
-        max_d
     }
 
     pub fn convert_to(&self, target: PackingKind, nvars: usize, order: MonomialOrder) -> Self {

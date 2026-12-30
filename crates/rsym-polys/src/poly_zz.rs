@@ -10,6 +10,7 @@ use crate::monomial::{
     GUARD_U64_8, GUARD_U64_16, GUARD_U128_8, GUARD_U128_16, MonomialOrder, MonomialStorage,
     PackingKind, choose_packing, cmp_flat, cmp_u64_8, cmp_u64_16, cmp_u128_8, cmp_u128_16,
     common_packing, div_exact_u64_8, div_exact_u64_16, div_exact_u128_8, div_exact_u128_16,
+    grevlex_xor_u64_8, grevlex_xor_u64_16, grevlex_xor_u128_8, grevlex_xor_u128_16,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -907,6 +908,11 @@ struct HeapItem<K: Copy> {
 #[inline]
 fn sift_down<K: Copy, F: Fn(K, K) -> Ordering>(heap: &mut [HeapItem<K>], mut i: usize, cmp: &F) {
     let n = heap.len();
+    if i >= n {
+        return;
+    }
+    // Floyd hole-sifting: save moving item once, shift best child up, write once at end.
+    let item = heap[i];
     loop {
         let left = 2 * i + 1;
         if left >= n {
@@ -918,13 +924,193 @@ fn sift_down<K: Copy, F: Fn(K, K) -> Ordering>(heap: &mut [HeapItem<K>], mut i: 
         } else {
             left
         };
-        if cmp(heap[best].key, heap[i].key) == Ordering::Greater {
-            heap.swap(i, best);
+        if cmp(heap[best].key, item.key) == Ordering::Greater {
+            heap[i] = heap[best];
             i = best;
         } else {
             break;
         }
     }
+    heap[i] = item;
+}
+
+// --- Open-addressed L1/L2 hash-accumulator multiplication (zero heap overhead) ---
+
+const HASH_MUL_MAX_PRODS: usize = 262_144;
+
+#[inline]
+fn hash_u64_slot(k: u64, shift: u32) -> usize {
+    (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize
+}
+
+#[inline]
+fn hash_u128_slot(k: u128, shift: u32) -> usize {
+    let folded = (k as u64) ^ ((k >> 64) as u64);
+    (folded.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize
+}
+
+fn grow_hash_u64(keys: &mut Vec<u64>, vals: &mut Vec<i128>, shift: &mut u32) {
+    let new_cap = keys.len() * 2;
+    let new_shift = 64 - new_cap.trailing_zeros();
+    let mask = new_cap - 1;
+    let mut nk = vec![u64::MAX; new_cap];
+    let mut nv = vec![0i128; new_cap];
+    for (&k, &v) in keys.iter().zip(vals.iter()) {
+        if k != u64::MAX {
+            let mut idx = hash_u64_slot(k, new_shift);
+            while nk[idx] != u64::MAX {
+                idx = (idx + 1) & mask;
+            }
+            nk[idx] = k;
+            nv[idx] = v;
+        }
+    }
+    *keys = nk;
+    *vals = nv;
+    *shift = new_shift;
+}
+
+fn hash_mul_packed_u64_small(
+    a_m: &[u64],
+    a_c: &[i64],
+    b_m: &[u64],
+    b_c: &[i64],
+    xor_mask: u64,
+) -> Option<(Vec<u64>, Vec<i64>)> {
+    let na = a_m.len();
+    let nb = b_m.len();
+    let est = (na + nb).saturating_mul(4).max(64).min(na * nb * 2 + 64);
+    let cap = est.next_power_of_two();
+    let mut shift = 64 - cap.trailing_zeros();
+    let mut keys = vec![u64::MAX; cap];
+    let mut vals = vec![0i128; cap];
+    let mut count = 0usize;
+
+    for i in 0..na {
+        let am = a_m[i];
+        let ac = a_c[i] as i128;
+        for j in 0..nb {
+            let k = am + b_m[j];
+            let prod = ac * (b_c[j] as i128);
+            let mask = keys.len() - 1;
+            let mut idx = hash_u64_slot(k, shift);
+            loop {
+                let slot_k = keys[idx];
+                if slot_k == k {
+                    vals[idx] = vals[idx].checked_add(prod)?;
+                    break;
+                }
+                if slot_k == u64::MAX {
+                    keys[idx] = k;
+                    vals[idx] = prod;
+                    count += 1;
+                    if count * 2 >= keys.len() {
+                        grow_hash_u64(&mut keys, &mut vals, &mut shift);
+                    }
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+    }
+
+    let mut entries: Vec<(u64, u64, i64)> = Vec::with_capacity(count);
+    for (&k, &v) in keys.iter().zip(vals.iter()) {
+        if k != u64::MAX && v != 0 {
+            let small = i64::try_from(v).ok()?;
+            entries.push((k ^ xor_mask, k, small));
+        }
+    }
+    entries.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+    let mut out_m = Vec::with_capacity(entries.len());
+    let mut out_c = Vec::with_capacity(entries.len());
+    for (_, k, c) in entries {
+        out_m.push(k);
+        out_c.push(c);
+    }
+    Some((out_m, out_c))
+}
+
+fn grow_hash_u128(keys: &mut Vec<u128>, vals: &mut Vec<i128>, shift: &mut u32) {
+    let new_cap = keys.len() * 2;
+    let new_shift = 64 - new_cap.trailing_zeros();
+    let mask = new_cap - 1;
+    let mut nk = vec![u128::MAX; new_cap];
+    let mut nv = vec![0i128; new_cap];
+    for (&k, &v) in keys.iter().zip(vals.iter()) {
+        if k != u128::MAX {
+            let mut idx = hash_u128_slot(k, new_shift);
+            while nk[idx] != u128::MAX {
+                idx = (idx + 1) & mask;
+            }
+            nk[idx] = k;
+            nv[idx] = v;
+        }
+    }
+    *keys = nk;
+    *vals = nv;
+    *shift = new_shift;
+}
+
+fn hash_mul_packed_u128_small(
+    a_m: &[u128],
+    a_c: &[i64],
+    b_m: &[u128],
+    b_c: &[i64],
+    xor_mask: u128,
+) -> Option<(Vec<u128>, Vec<i64>)> {
+    let na = a_m.len();
+    let nb = b_m.len();
+    let est = (na + nb).saturating_mul(4).max(64).min(na * nb * 2 + 64);
+    let cap = est.next_power_of_two();
+    let mut shift = 64 - cap.trailing_zeros();
+    let mut keys = vec![u128::MAX; cap];
+    let mut vals = vec![0i128; cap];
+    let mut count = 0usize;
+
+    for i in 0..na {
+        let am = a_m[i];
+        let ac = a_c[i] as i128;
+        for j in 0..nb {
+            let k = am + b_m[j];
+            let prod = ac * (b_c[j] as i128);
+            let mask = keys.len() - 1;
+            let mut idx = hash_u128_slot(k, shift);
+            loop {
+                let slot_k = keys[idx];
+                if slot_k == k {
+                    vals[idx] = vals[idx].checked_add(prod)?;
+                    break;
+                }
+                if slot_k == u128::MAX {
+                    keys[idx] = k;
+                    vals[idx] = prod;
+                    count += 1;
+                    if count * 2 >= keys.len() {
+                        grow_hash_u128(&mut keys, &mut vals, &mut shift);
+                    }
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+    }
+
+    let mut entries: Vec<(u128, u128, i64)> = Vec::with_capacity(count);
+    for (&k, &v) in keys.iter().zip(vals.iter()) {
+        if k != u128::MAX && v != 0 {
+            let small = i64::try_from(v).ok()?;
+            entries.push((k ^ xor_mask, k, small));
+        }
+    }
+    entries.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+    let mut out_m = Vec::with_capacity(entries.len());
+    let mut out_c = Vec::with_capacity(entries.len());
+    for (_, k, c) in entries {
+        out_m.push(k);
+        out_c.push(c);
+    }
+    Some((out_m, out_c))
 }
 
 fn heap_mul_packed_small<K: Copy + Eq>(
@@ -1051,22 +1237,39 @@ fn mul_heap_small(
     nvars: usize,
     order: MonomialOrder,
 ) -> Option<(MonomialStorage, Vec<i64>)> {
+    let use_hash = a_c.len().saturating_mul(b_c.len()) <= HASH_MUL_MAX_PRODS;
     match (a_m, b_m) {
         (MonomialStorage::PackedU64_8(am), MonomialStorage::PackedU64_8(bm)) => {
-            heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u64_8(x, y, order))
-                .map(|(m, c)| (MonomialStorage::PackedU64_8(m), c))
+            if use_hash {
+                hash_mul_packed_u64_small(am, a_c, bm, b_c, grevlex_xor_u64_8(order))
+            } else {
+                heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u64_8(x, y, order))
+            }
+            .map(|(m, c)| (MonomialStorage::PackedU64_8(m), c))
         }
         (MonomialStorage::PackedU64_16(am), MonomialStorage::PackedU64_16(bm)) => {
-            heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u64_16(x, y, order))
-                .map(|(m, c)| (MonomialStorage::PackedU64_16(m), c))
+            if use_hash {
+                hash_mul_packed_u64_small(am, a_c, bm, b_c, grevlex_xor_u64_16(order))
+            } else {
+                heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u64_16(x, y, order))
+            }
+            .map(|(m, c)| (MonomialStorage::PackedU64_16(m), c))
         }
         (MonomialStorage::PackedU128_8(am), MonomialStorage::PackedU128_8(bm)) => {
-            heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u128_8(x, y, order))
-                .map(|(m, c)| (MonomialStorage::PackedU128_8(m), c))
+            if use_hash {
+                hash_mul_packed_u128_small(am, a_c, bm, b_c, grevlex_xor_u128_8(order))
+            } else {
+                heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u128_8(x, y, order))
+            }
+            .map(|(m, c)| (MonomialStorage::PackedU128_8(m), c))
         }
         (MonomialStorage::PackedU128_16(am), MonomialStorage::PackedU128_16(bm)) => {
-            heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u128_16(x, y, order))
-                .map(|(m, c)| (MonomialStorage::PackedU128_16(m), c))
+            if use_hash {
+                hash_mul_packed_u128_small(am, a_c, bm, b_c, grevlex_xor_u128_16(order))
+            } else {
+                heap_mul_packed_small(am, a_c, bm, b_c, |x, y| x + y, |x, y| cmp_u128_16(x, y, order))
+            }
+            .map(|(m, c)| (MonomialStorage::PackedU128_16(m), c))
         }
         (
             MonomialStorage::Flat { stride, data: ad },
@@ -1208,15 +1411,20 @@ pub(crate) enum DivOutcome<T> {
 
 #[inline]
 fn sift_up<K: Copy, F: Fn(K, K) -> Ordering>(heap: &mut [HeapItem<K>], mut i: usize, cmp: &F) {
+    if i == 0 {
+        return;
+    }
+    let item = heap[i];
     while i > 0 {
         let parent = (i - 1) / 2;
-        if cmp(heap[i].key, heap[parent].key) == Ordering::Greater {
-            heap.swap(i, parent);
+        if cmp(item.key, heap[parent].key) == Ordering::Greater {
+            heap[i] = heap[parent];
             i = parent;
         } else {
             break;
         }
     }
+    heap[i] = item;
 }
 
 fn heap_div_packed_small<K: Copy + Eq>(

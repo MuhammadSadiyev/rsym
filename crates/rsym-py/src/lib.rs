@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use dashu_int::{IBig, UBig};
 use dashu_ratio::RBig;
+use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{
     PyAssertionError, PyMemoryError, PyTypeError, PyValueError, PyZeroDivisionError,
 };
@@ -61,9 +62,13 @@ struct SharedContext {
 }
 
 impl SharedContext {
-    fn new(max_nodes: Option<usize>, max_pool_entries: Option<usize>) -> Self {
+    fn new(
+        max_nodes: Option<usize>,
+        max_pool_entries: Option<usize>,
+        gc_threshold: Option<usize>,
+    ) -> Self {
         Self {
-            state: Mutex::new(PyContext::new(max_nodes, max_pool_entries)),
+            state: Mutex::new(PyContext::new(max_nodes, max_pool_entries, gc_threshold)),
             pending_frees: Mutex::new(Vec::new()),
         }
     }
@@ -90,16 +95,45 @@ struct PyContext {
     roots: Vec<Option<ExprId>>,
     free_slots: Vec<u32>,
     live_roots: usize,
+    gc_threshold: Option<usize>,
+    next_gc_trigger: usize,
 }
 
 impl PyContext {
-    fn new(max_nodes: Option<usize>, max_pool_entries: Option<usize>) -> Self {
+    fn new(
+        max_nodes: Option<usize>,
+        max_pool_entries: Option<usize>,
+        gc_threshold: Option<usize>,
+    ) -> Self {
         Self {
             arena: Arena::with_limits(max_nodes, max_pool_entries),
             roots: Vec::new(),
             free_slots: Vec::new(),
             live_roots: 0,
+            gc_threshold,
+            next_gc_trigger: gc_threshold.unwrap_or(usize::MAX),
         }
+    }
+
+    /// Top-level safepoint GC hook (NEVER called inside `intern_*` or Rust algorithms).
+    fn maybe_safepoint_gc(&mut self, pending_mutex: &Mutex<Vec<u32>>) {
+        if let Some(base) = self.gc_threshold
+            && self.arena.len() >= self.next_gc_trigger
+        {
+            self.drain_pending_frees(pending_mutex);
+            let stats = self.arena.gc(&mut self.roots);
+            // Grow next trigger proportionally to live nodes so GC stays amortized O(1).
+            self.next_gc_trigger = base.max(stats.nodes_after.saturating_mul(2));
+        }
+    }
+
+    fn run_gc(&mut self, pending_mutex: &Mutex<Vec<u32>>) -> rsym_core::GcStats {
+        self.drain_pending_frees(pending_mutex);
+        let stats = self.arena.gc(&mut self.roots);
+        if let Some(base) = self.gc_threshold {
+            self.next_gc_trigger = base.max(stats.nodes_after.saturating_mul(2));
+        }
+        stats
     }
 
     fn drain_pending_frees(&mut self, pending_mutex: &Mutex<Vec<u32>>) {
@@ -137,7 +171,7 @@ impl PyContext {
 
 fn default_ctx_arc() -> Arc<SharedContext> {
     static DEFAULT_CTX: OnceLock<Arc<SharedContext>> = OnceLock::new();
-    Arc::clone(DEFAULT_CTX.get_or_init(|| Arc::new(SharedContext::new(None, None))))
+    Arc::clone(DEFAULT_CTX.get_or_init(|| Arc::new(SharedContext::new(None, None, None))))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -915,11 +949,15 @@ impl Context {
 #[pymethods]
 impl Context {
     #[new]
-    #[pyo3(signature = (max_nodes = None, max_pool_entries = None))]
-    fn new(max_nodes: Option<usize>, max_pool_entries: Option<usize>) -> Self {
+    #[pyo3(signature = (max_nodes = None, max_pool_entries = None, gc_threshold = None))]
+    fn new(
+        max_nodes: Option<usize>,
+        max_pool_entries: Option<usize>,
+        gc_threshold: Option<usize>,
+    ) -> Self {
         let pool = max_pool_entries.or_else(|| max_nodes.map(|n| n.saturating_mul(8)));
         Self {
-            inner: Arc::new(SharedContext::new(max_nodes, pool)),
+            inner: Arc::new(SharedContext::new(max_nodes, pool, gc_threshold)),
         }
     }
 
@@ -1309,6 +1347,9 @@ impl Context {
     fn pool_lens(&self) -> (usize, usize, usize) {
         self.inner.lock_state().arena.pool_lens()
     }
+    fn big_pool_lens(&self) -> (usize, usize) {
+        self.inner.lock_state().arena.big_pool_lens()
+    }
     fn scratch_lens(&self) -> (usize, usize, usize) {
         self.inner.lock_state().arena.scratch_lens()
     }
@@ -1320,6 +1361,48 @@ impl Context {
     }
     fn max_pool_entries(&self) -> Option<usize> {
         self.inner.lock_state().arena.max_pool_entries()
+    }
+
+    /// Explicit safepoint compacting garbage collection across all pools.
+    fn gc(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let stats = self.inner.lock_state().run_gc(&self.inner.pending_frees);
+        let d = PyDict::new(py);
+        d.set_item("nodes_before", stats.nodes_before)?;
+        d.set_item("nodes_after", stats.nodes_after)?;
+        d.set_item("add_terms_before", stats.add_terms_before)?;
+        d.set_item("add_terms_after", stats.add_terms_after)?;
+        d.set_item("pow_terms_before", stats.pow_terms_before)?;
+        d.set_item("pow_terms_after", stats.pow_terms_after)?;
+        d.set_item("expr_args_before", stats.expr_args_before)?;
+        d.set_item("expr_args_after", stats.expr_args_after)?;
+        d.set_item("big_ints_before", stats.big_ints_before)?;
+        d.set_item("big_ints_after", stats.big_ints_after)?;
+        d.set_item("big_rats_before", stats.big_rats_before)?;
+        d.set_item("big_rats_after", stats.big_rats_after)?;
+        Ok(d.unbind())
+    }
+
+    /// Compiles a real-valued expression DAG into an L1-tiled chunked bytecode VM.
+    fn compile(&self, expr: &Expr, vars: &Bound<'_, PyAny>) -> PyResult<CompiledExpr> {
+        ensure_same_ctx(&self.inner, &expr.ctx)?;
+        let mut var_slots = Vec::new();
+        for item in vars.try_iter()? {
+            let v_obj = item?;
+            let v_expr = v_obj.cast::<Expr>().map_err(|_| {
+                PyTypeError::new_err("compile variables must be rsym.Expr symbols")
+            })?;
+            let vref = v_expr.borrow();
+            ensure_same_ctx(&self.inner, &vref.ctx)?;
+            var_slots.push(vref.slot);
+        }
+        let guard = self.inner.lock_state();
+        let root = guard.get_root(expr.slot);
+        let var_ids: Vec<ExprId> = var_slots.iter().map(|&s| guard.get_root(s)).collect();
+        let compiled = guard
+            .arena
+            .compile(root, &var_ids)
+            .map_err(map_arena_err)?;
+        Ok(CompiledExpr { inner: compiled })
     }
 }
 
@@ -1441,11 +1524,20 @@ impl Expr {
         let root = guard.get_root(self.slot);
         let res = rsym_polys::expand(&mut guard.arena, root).map_err(map_arena_err)?;
         let slot = guard.alloc_root(res, &self.ctx.pending_frees);
+        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.ctx),
             slot,
         })
+    }
+
+    /// Compiles this expression DAG into an L1-tiled chunked bytecode VM over `vars`.
+    fn compile(&self, vars: &Bound<'_, PyAny>) -> PyResult<CompiledExpr> {
+        Context {
+            inner: Arc::clone(&self.ctx),
+        }
+        .compile(self, vars)
     }
 
     fn __str__(&self) -> String {
@@ -2029,6 +2121,187 @@ impl Poly {
     }
 }
 
+/// Compiled L1-tiled chunked bytecode VM supporting zero-copy NumPy `f64` batch evaluation.
+#[pyclass]
+pub struct CompiledExpr {
+    inner: rsym_core::CompiledExpr,
+}
+
+#[pymethods]
+impl CompiledExpr {
+    fn num_vars(&self) -> usize {
+        self.inner.num_vars()
+    }
+
+    fn num_regs(&self) -> usize {
+        self.inner.num_regs()
+    }
+
+    fn num_insts(&self) -> usize {
+        self.inner.num_insts()
+    }
+
+    #[pyo3(signature = (*args))]
+    fn eval(&self, args: &Bound<'_, PyTuple>) -> PyResult<f64> {
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args.iter() {
+            vals.push(a.extract::<f64>()?);
+        }
+        self.inner.eval_scalar(&vals).map_err(map_arena_err)
+    }
+
+    #[pyo3(signature = (arrays, parallel = true))]
+    fn eval_batch(
+        &self,
+        py: Python<'_>,
+        arrays: &Bound<'_, PyAny>,
+        parallel: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let items: Vec<Bound<'_, PyAny>> = arrays.try_iter()?.collect::<PyResult<_>>()?;
+        if items.len() != self.inner.num_vars() {
+            return Err(PyValueError::new_err(format!(
+                "expected {} input arrays, got {}",
+                self.inner.num_vars(),
+                items.len()
+            )));
+        }
+
+        // Keep Python buffer pins and fallback owned Vecs alive across `py.detach`.
+        enum InputHold {
+            Pinned {
+                _buf: PyBuffer<f64>,
+                ptr: usize,
+                len: usize,
+            },
+            Owned(Vec<f64>),
+        }
+
+        let mut holds: Vec<InputHold> = Vec::with_capacity(items.len());
+        let mut np_mod: Option<Bound<'_, PyModule>> = None;
+        let mut expected_len: Option<usize> = None;
+
+        for item in items {
+            let hold = if let Ok(buf) = PyBuffer::<f64>::get(&item) {
+                if buf.dimensions() != 1 {
+                    return Err(PyValueError::new_err(
+                        "eval_batch input arrays must be 1-dimensional",
+                    ));
+                }
+                let len = buf.item_count();
+                if buf.is_c_contiguous()
+                    && let Some(ptr) = buf.as_slice_ptr()
+                {
+                    InputHold::Pinned {
+                        _buf: buf,
+                        ptr: ptr.as_ptr() as *const f64 as usize,
+                        len,
+                    }
+                } else {
+                    let mut vec = vec![0.0f64; len];
+                    buf.copy_to_slice(py, &mut vec)?;
+                    InputHold::Owned(vec)
+                }
+            } else {
+                let np = match np_mod.as_ref() {
+                    Some(m) => m,
+                    None => {
+                        let m = py.import("numpy")?;
+                        np_mod = Some(m);
+                        np_mod.as_ref().unwrap()
+                    }
+                };
+                let dtype_f64 = np.getattr("float64")?;
+                let kwargs = PyDict::new(py);
+                kwargs.set_item("dtype", dtype_f64)?;
+                let cont = np.call_method("ascontiguousarray", (&item,), Some(&kwargs))?;
+                let buf = PyBuffer::<f64>::get(&cont)?;
+                if buf.dimensions() != 1 {
+                    return Err(PyValueError::new_err(
+                        "eval_batch input arrays must be 1-dimensional",
+                    ));
+                }
+                let len = buf.item_count();
+                if let Some(ptr) = buf.as_slice_ptr() {
+                    InputHold::Pinned {
+                        _buf: buf,
+                        ptr: ptr.as_ptr() as *const f64 as usize,
+                        len,
+                    }
+                } else {
+                    let mut vec = vec![0.0f64; len];
+                    buf.copy_to_slice(py, &mut vec)?;
+                    InputHold::Owned(vec)
+                }
+            };
+
+            let cur_len = match &hold {
+                InputHold::Pinned { len, .. } => *len,
+                InputHold::Owned(v) => v.len(),
+            };
+            if let Some(el) = expected_len {
+                if cur_len != el {
+                    return Err(PyValueError::new_err(format!(
+                        "all eval_batch input arrays must have equal length ({el} vs {cur_len})"
+                    )));
+                }
+            } else {
+                expected_len = Some(cur_len);
+            }
+            holds.push(hold);
+        }
+
+        let n = expected_len.unwrap_or(0);
+        let np = match np_mod {
+            Some(m) => m,
+            None => py.import("numpy")?,
+        };
+        let dtype_f64 = np.getattr("float64")?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("dtype", dtype_f64)?;
+        let out_arr = np.call_method("empty", (n,), Some(&kwargs))?;
+        if n == 0 {
+            return Ok(out_arr.unbind());
+        }
+
+        let out_buf = PyBuffer::<f64>::get(&out_arr)?;
+        let out_ptr = out_buf
+            .as_slice_ptr()
+            .ok_or_else(|| PyValueError::new_err("output NumPy buffer is not contiguous"))?
+            .as_ptr() as *mut f64 as usize;
+
+        let input_ptrs: Vec<(usize, usize)> = holds
+            .iter()
+            .map(|h| match h {
+                InputHold::Pinned { ptr, len, .. } => (*ptr, *len),
+                InputHold::Owned(v) => (v.as_ptr() as usize, v.len()),
+            })
+            .collect();
+
+        let vm = &self.inner;
+        let eval_res = py.detach(move || {
+            // Safety: all `PyBuffer`s and owned `Vec<f64>`s remain pinned/alive on the caller's
+            // stack frame for the entire duration of `py.detach`; `out_arr` is freshly allocated
+            // and disjoint from all input arrays.
+            let inputs: Vec<&[f64]> = input_ptrs
+                .iter()
+                .map(|&(p, l)| unsafe { std::slice::from_raw_parts(p as *const f64, l) })
+                .collect();
+            let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f64, n) };
+            vm.eval_batch(&inputs, out_slice, parallel)
+        });
+
+        drop(out_buf);
+        drop(holds);
+        eval_res.map_err(map_arena_err)?;
+        Ok(out_arr.unbind())
+    }
+}
+
+#[pyfunction]
+fn compile(expr: &Expr, vars: &Bound<'_, PyAny>) -> PyResult<CompiledExpr> {
+    expr.compile(vars)
+}
+
 #[pyfunction]
 #[pyo3(signature = (expr, var, n = 1))]
 fn diff(expr: &Expr, var: &Bound<'_, PyAny>, n: usize) -> PyResult<Expr> {
@@ -2078,6 +2351,7 @@ fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Context>()?;
     m.add_class::<Expr>()?;
     m.add_class::<Poly>()?;
+    m.add_class::<CompiledExpr>()?;
     m.add_function(wrap_pyfunction!(default_context, m)?)?;
     m.add_function(wrap_pyfunction!(py_symbol, m)?)?;
     m.add_function(wrap_pyfunction!(symbols, m)?)?;
@@ -2105,6 +2379,7 @@ fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_derivative, m)?)?;
     m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(expand, m)?)?;
+    m.add_function(wrap_pyfunction!(compile, m)?)?;
     m.add_function(wrap_pyfunction!(py_poly, m)?)?;
     m.add_function(wrap_pyfunction!(expr_node_size, m)?)?;
     m.add_function(wrap_pyfunction!(expr_meta_size, m)?)?;

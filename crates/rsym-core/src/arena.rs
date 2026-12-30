@@ -45,8 +45,8 @@ pub struct SymbolData {
 /// - `max_nodes` enforces a deterministic node budget (returning `ArenaError::NodeBudgetExceeded`
 ///   when inserting a *new* unique node past the limit; cache hits always succeed).
 pub struct Arena {
-    nodes: Vec<ExprNode>,
-    meta: Vec<ExprMeta>,
+    pub(crate) nodes: Vec<ExprNode>,
+    pub(crate) meta: Vec<ExprMeta>,
 
     // Permanent flat pools for variable-length node payloads (no per-node heap allocation).
     pub(crate) add_terms: Vec<AddTerm>,
@@ -59,15 +59,15 @@ pub struct Arena {
     pub(crate) scratch_args: Vec<ExprId>,
 
     // Deduplicated big-number and symbol tables.
-    big_ints: Vec<IBig>,
-    big_int_map: FxHashMap<IBig, BigIntId>,
-    big_rats: Vec<RBig>,
-    big_rat_map: FxHashMap<RBig, BigRatId>,
-    symbols: Vec<SymbolData>,
-    sym_map: FxHashMap<(Box<str>, AssumptionBits), SymId>,
+    pub(crate) big_ints: Vec<IBig>,
+    pub(crate) big_int_map: FxHashMap<IBig, BigIntId>,
+    pub(crate) big_rats: Vec<RBig>,
+    pub(crate) big_rat_map: FxHashMap<RBig, BigRatId>,
+    pub(crate) symbols: Vec<SymbolData>,
+    pub(crate) sym_map: FxHashMap<(Box<str>, AssumptionBits), SymId>,
 
     // Keyless hash-consing table indexing directly into `nodes`.
-    intern_table: HashTable<ExprId>,
+    pub(crate) intern_table: HashTable<ExprId>,
 
     // Optional deterministic node & pool entry budgets for OOM-safe execution.
     max_nodes: Option<usize>,
@@ -125,6 +125,12 @@ impl Arena {
     #[inline]
     pub fn pool_lens(&self) -> (usize, usize, usize) {
         (self.add_terms.len(), self.pow_terms.len(), self.expr_args.len())
+    }
+
+    /// Returns deduplicated big-number table lengths: `(big_ints, big_rats)`.
+    #[inline]
+    pub fn big_pool_lens(&self) -> (usize, usize) {
+        (self.big_ints.len(), self.big_rats.len())
     }
 
     /// Returns total entries across all permanent flat pools.
@@ -224,7 +230,7 @@ impl Arena {
 
     /// Content-based structural hash for fixed-size nodes (never hashes pool `Span` offsets).
     #[inline]
-    fn hash_fixed_node(node: &ExprNode) -> u64 {
+    pub(crate) fn hash_fixed_node(node: &ExprNode) -> u64 {
         let mut h = FxHasher::default();
         match *node {
             ExprNode::Int(v) => {
@@ -274,7 +280,7 @@ impl Arena {
     }
 
     #[inline]
-    fn hash_add(coeff: ExprId, terms: &[AddTerm]) -> u64 {
+    pub(crate) fn hash_add(coeff: ExprId, terms: &[AddTerm]) -> u64 {
         let mut h = FxHasher::default();
         TAG_ADD.hash(&mut h);
         coeff.hash(&mut h);
@@ -287,7 +293,7 @@ impl Arena {
     }
 
     #[inline]
-    fn hash_mul(coeff: ExprId, comm: &[PowTerm], noncomm: &[ExprId]) -> u64 {
+    pub(crate) fn hash_mul(coeff: ExprId, comm: &[PowTerm], noncomm: &[ExprId]) -> u64 {
         let mut h = FxHasher::default();
         TAG_MUL.hash(&mut h);
         coeff.hash(&mut h);
@@ -304,8 +310,7 @@ impl Arena {
     }
 
     #[inline]
-    #[allow(dead_code)]
-    fn hash_nary(op: NaryOp, args: &[ExprId]) -> u64 {
+    pub(crate) fn hash_nary(op: NaryOp, args: &[ExprId]) -> u64 {
         let mut h = FxHasher::default();
         TAG_NARY_FN.hash(&mut h);
         op.hash(&mut h);
