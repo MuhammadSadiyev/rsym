@@ -54,7 +54,7 @@ pub fn expand(arena: &mut Arena, root: ExprId) -> Result<ExprId, ArenaError> {
                     arena.order(new_args[0], vp)
                 }
                 NaryOp::AccumBounds => arena.accum_bounds(new_args[0], new_args[1]),
-                NaryOp::RootOf | NaryOp::User(_) => Ok(root),
+                NaryOp::RootOf | NaryOp::Integral | NaryOp::User(_) => Ok(root),
             };
         }
         ExprNode::Pow { base, exp } => {

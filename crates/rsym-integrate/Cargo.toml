@@ -1,0 +1,15 @@
+[package]
+name = "rsym-integrate"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dashu-int.workspace = true
+dashu-ratio.workspace = true
+rsym-calculus = { path = "../rsym-calculus" }
+rsym-core = { path = "../rsym-core" }
+rsym-matrices = { path = "../rsym-matrices" }
+rsym-polys = { path = "../rsym-polys" }
+rsym-simplify = { path = "../rsym-simplify" }
+rsym-solvers = { path = "../rsym-solvers" }
+rustc-hash.workspace = true

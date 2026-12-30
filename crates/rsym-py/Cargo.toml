@@ -22,3 +22,4 @@ rsym-matrices = { path = "../rsym-matrices" }
 rsym-calculus = { path = "../rsym-calculus" }
 rsym-simplify = { path = "../rsym-simplify" }
 rsym-solvers = { path = "../rsym-solvers" }
+rsym-integrate = { path = "../rsym-integrate" }

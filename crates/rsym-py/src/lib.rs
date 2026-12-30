@@ -27,6 +27,21 @@ use rsym_core::{
 };
 use rustc_hash::FxHashMap;
 
+fn map_integrate_err(err: rsym_integrate::IntegrateError) -> PyErr {
+    match err {
+        rsym_integrate::IntegrateError::BudgetExceeded(msg) => {
+            PyMemoryError::new_err(format!("integration budget exceeded: {msg}"))
+        }
+        rsym_integrate::IntegrateError::InvalidArgument(msg) => PyValueError::new_err(msg),
+        rsym_integrate::IntegrateError::Arena(e) => map_arena_err(e),
+        rsym_integrate::IntegrateError::Poly(e) => map_poly_err(e),
+        rsym_integrate::IntegrateError::Matrix(e) => map_matrix_err(e),
+        rsym_integrate::IntegrateError::Calculus(e) => map_calculus_err(e),
+        rsym_integrate::IntegrateError::Simplify(e) => map_simplify_err(e),
+        rsym_integrate::IntegrateError::Solver(e) => map_solver_err(e),
+    }
+}
+
 fn map_solver_err(err: rsym_solvers::SolverError) -> PyErr {
     match err {
         rsym_solvers::SolverError::BudgetExceeded { kind, limit } => {
@@ -92,6 +107,24 @@ fn find_free_symbols(arena: &Arena, root: ExprId) -> Vec<ExprId> {
             ExprNode::NaryFn {
                 op: NaryOp::RootOf, ..
             } => {}
+            ExprNode::NaryFn {
+                op: NaryOp::Integral,
+                args,
+            } => {
+                let slice = arena.expr_args(args);
+                if slice.len() == 4 {
+                    let (f, u, a, b) = (slice[0], slice[1], slice[2], slice[3]);
+                    for sym in find_free_symbols(arena, f) {
+                        if sym != u && seen_syms.insert(sym) {
+                            syms.push(sym);
+                        }
+                    }
+                    stack.push(a);
+                    stack.push(b);
+                } else {
+                    stack.extend_from_slice(slice);
+                }
+            }
             ExprNode::NaryFn { args, .. } => stack.extend_from_slice(arena.expr_args(args)),
             ExprNode::Add { coeff, terms } => {
                 stack.push(coeff);
@@ -693,6 +726,7 @@ struct SymPySingletons<'py> {
     order_cls: Bound<'py, PyAny>,
     accum_bounds_cls: Bound<'py, PyAny>,
     crootof_cls: Bound<'py, PyAny>,
+    integral_cls: Bound<'py, PyAny>,
     eq_cls: Bound<'py, PyAny>,
     atan2_cls: Bound<'py, PyAny>,
     min_cls: Bound<'py, PyAny>,
@@ -736,6 +770,7 @@ impl<'py> SymPySingletons<'py> {
             order_cls: sympy.getattr("Order")?,
             accum_bounds_cls: sympy.getattr("AccumBounds")?,
             crootof_cls: sympy.getattr("CRootOf")?,
+            integral_cls: sympy.getattr("Integral")?,
             eq_cls: sympy.getattr("Eq")?,
             atan2_cls: sympy.getattr("atan2")?,
             min_cls: sympy.getattr("Min")?,
@@ -887,6 +922,29 @@ fn build_sympy_from_snapshot<'py>(
                             .call1((py_args[0].clone_ref(py), py_args[2].clone_ref(py)))?
                             .unbind()
                     }
+                    NaryOp::Integral => {
+                        if py_args.len() == 2 {
+                            sp.integral_cls
+                                .call1((py_args[0].clone_ref(py), py_args[1].clone_ref(py)))?
+                                .unbind()
+                        } else if py_args.len() == 4 {
+                            let lim = PyTuple::new(
+                                py,
+                                [
+                                    py_args[1].clone_ref(py),
+                                    py_args[2].clone_ref(py),
+                                    py_args[3].clone_ref(py),
+                                ],
+                            )?;
+                            sp.integral_cls
+                                .call1((py_args[0].clone_ref(py), lim))?
+                                .unbind()
+                        } else {
+                            return Err(PyValueError::new_err(
+                                "Integral expects 2 or 4 internal args",
+                            ));
+                        }
+                    }
                     _ => {
                         let tuple = PyTuple::new(py, py_args)?;
                         let kwargs = PyDict::new(py);
@@ -896,7 +954,10 @@ fn build_sympy_from_snapshot<'py>(
                             NaryOp::Min => sp.min_cls.call(tuple, Some(&kwargs))?.unbind(),
                             NaryOp::Max => sp.max_cls.call(tuple, Some(&kwargs))?.unbind(),
                             NaryOp::Derivative => sp.deriv_cls.call(tuple, Some(&kwargs))?.unbind(),
-                            NaryOp::Order | NaryOp::AccumBounds | NaryOp::RootOf => unreachable!(),
+                            NaryOp::Order
+                            | NaryOp::AccumBounds
+                            | NaryOp::RootOf
+                            | NaryOp::Integral => unreachable!(),
                             NaryOp::User(_) => {
                                 return Err(pyo3::exceptions::PyNotImplementedError::new_err(
                                     "user function export not implemented",
@@ -1095,6 +1156,40 @@ fn capture_sympy_ir<'py>(
         let i_id = out.len() as u32;
         out.push(PyAstNode::SmallInt(idx_val));
         PyAstNode::NaryFn(NaryOp::RootOf, vec![p_id, v_id, i_id])
+    } else if obj.is_instance(&sp.integral_cls)? {
+        let mut cur_id = capture_sympy_ir(&obj.getattr("function")?, sp, memo, out)?;
+        let limits_obj = obj.getattr("limits")?;
+        let lim_items: Vec<Bound<'_, PyAny>> = limits_obj
+            .try_iter()?
+            .collect::<PyResult<Vec<_>>>()?;
+        if lim_items.is_empty() {
+            return Err(PyValueError::new_err("Integral has no limits"));
+        }
+        let mut last_node = None;
+        for (i, lim) in lim_items.iter().enumerate() {
+            let l_len = lim.len()?;
+            let node = if l_len == 1 {
+                let v_id = capture_sympy_ir(&lim.get_item(0)?, sp, memo, out)?;
+                PyAstNode::NaryFn(NaryOp::Integral, vec![cur_id, v_id])
+            } else if l_len == 3 {
+                let v_id = capture_sympy_ir(&lim.get_item(0)?, sp, memo, out)?;
+                let lo_id = capture_sympy_ir(&lim.get_item(1)?, sp, memo, out)?;
+                let hi_id = capture_sympy_ir(&lim.get_item(2)?, sp, memo, out)?;
+                PyAstNode::NaryFn(NaryOp::Integral, vec![cur_id, v_id, lo_id, hi_id])
+            } else {
+                return Err(PyValueError::new_err(
+                    "Integral limit tuple must have length 1 or 3",
+                ));
+            };
+            if i + 1 == lim_items.len() {
+                last_node = Some(node);
+            } else {
+                let next_id = out.len() as u32;
+                out.push(node);
+                cur_id = next_id;
+            }
+        }
+        last_node.unwrap()
     } else if obj.is_instance(&sp.cot_cls)? {
         let arg_obj = obj.getattr("args")?.get_item(0)?;
         let a = capture_sympy_ir(&arg_obj, sp, memo, out)?;
@@ -1195,6 +1290,14 @@ fn lower_ir_into_arena(arena: &mut Arena, nodes: &[PyAstNode], root: u32) -> Res
                             ));
                         }
                         arena.root_of(mapped[0], mapped[1], idx as u32)?
+                    }
+                    NaryOp::Integral => {
+                        let lim = if mapped.len() == 4 {
+                            Some((mapped[2], mapped[3]))
+                        } else {
+                            None
+                        };
+                        arena.integral(mapped[0], mapped[1], lim)?
                     }
                     NaryOp::User(_) => return Err(ArenaError::InvalidArgument("unsupported user func".into())),
                 }
@@ -2391,6 +2494,102 @@ impl Context {
         })
     }
 
+    #[pyo3(name = "Integral", signature = (expr, *limits))]
+    fn integral(&self, expr: &Bound<'_, PyAny>, limits: &Bound<'_, PyTuple>) -> PyResult<Expr> {
+        let e_op = extract_py_operand(&self.inner, expr)?;
+        let lim_specs = extract_integral_limits(&self.inner, limits)?;
+        let mut guard = self.inner.lock_state();
+        let mut cur = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
+        if lim_specs.is_empty() {
+            let fs = find_free_symbols(&guard.arena, cur);
+            if fs.len() != 1 {
+                return Err(PyValueError::new_err(
+                    "Integral requires an explicit integration variable when expression does not have a unique free symbol",
+                ));
+            }
+            cur = guard
+                .arena
+                .integral(cur, fs[0], None)
+                .map_err(map_arena_err)?;
+        } else {
+            for (v_op, bounds) in lim_specs {
+                let vid = intern_operand(&mut guard, v_op).map_err(map_arena_err)?;
+                let lim = match bounds {
+                    Some((lo_op, hi_op)) => {
+                        let lo = intern_operand(&mut guard, lo_op).map_err(map_arena_err)?;
+                        let hi = intern_operand(&mut guard, hi_op).map_err(map_arena_err)?;
+                        Some((lo, hi))
+                    }
+                    None => None,
+                };
+                cur = guard
+                    .arena
+                    .integral(cur, vid, lim)
+                    .map_err(map_arena_err)?;
+            }
+        }
+        let slot = guard.alloc_root_and_gc(cur, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    #[pyo3(signature = (expr, *limits, max_steps = None))]
+    fn integrate(
+        &self,
+        expr: &Bound<'_, PyAny>,
+        limits: &Bound<'_, PyTuple>,
+        max_steps: Option<usize>,
+    ) -> PyResult<Expr> {
+        let e_op = extract_py_operand(&self.inner, expr)?;
+        let lim_specs = extract_integral_limits(&self.inner, limits)?;
+        let mut budget = rsym_integrate::IntegrateBudget::default();
+        if let Some(ms) = max_steps {
+            budget = budget.with_max_steps(ms);
+        }
+        let mut guard = self.inner.lock_state();
+        let mut cur = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
+        if lim_specs.is_empty() {
+            let fs = find_free_symbols(&guard.arena, cur);
+            if fs.len() != 1 {
+                return Err(PyValueError::new_err(
+                    "integrate requires an explicit integration variable when expression does not have a unique free symbol",
+                ));
+            }
+            cur = rsym_integrate::integrate(&mut guard.arena, cur, fs[0], budget)
+                .map_err(map_integrate_err)?;
+        } else {
+            for (v_op, bounds) in lim_specs {
+                let vid = intern_operand(&mut guard, v_op).map_err(map_arena_err)?;
+                cur = match bounds {
+                    Some((lo_op, hi_op)) => {
+                        let lo = intern_operand(&mut guard, lo_op).map_err(map_arena_err)?;
+                        let hi = intern_operand(&mut guard, hi_op).map_err(map_arena_err)?;
+                        rsym_integrate::integrate_definite(
+                            &mut guard.arena,
+                            cur,
+                            vid,
+                            lo,
+                            hi,
+                            budget,
+                        )
+                        .map_err(map_integrate_err)?
+                    }
+                    None => rsym_integrate::integrate(&mut guard.arena, cur, vid, budget)
+                        .map_err(map_integrate_err)?,
+                };
+            }
+        }
+        let slot = guard.alloc_root_and_gc(cur, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
     #[pyo3(signature = (expr, ratio = 1.7, max_steps = 256))]
     fn simplify(&self, expr: &Bound<'_, PyAny>, ratio: f64, max_steps: usize) -> PyResult<Expr> {
         let e_op = extract_py_operand(&self.inner, expr)?;
@@ -3112,6 +3311,30 @@ impl Expr {
             inner: Arc::clone(&self.ctx),
         }
         .limit(self_obj.bind(py), x, z0, dir)
+    }
+
+    #[pyo3(signature = (*limits, max_steps = None))]
+    fn integrate(
+        &self,
+        py: Python<'_>,
+        limits: &Bound<'_, PyTuple>,
+        max_steps: Option<usize>,
+    ) -> PyResult<Expr> {
+        let self_obj = Py::new(
+            py,
+            Expr {
+                ctx: Arc::clone(&self.ctx),
+                slot: {
+                    let mut guard = self.ctx.lock_state();
+                    let id = guard.get_root(self.slot);
+                    guard.alloc_root(id, &self.ctx.pending_frees)
+                },
+            },
+        )?;
+        Context {
+            inner: Arc::clone(&self.ctx),
+        }
+        .integrate(self_obj.bind(py), limits, max_steps)
     }
 
     #[pyo3(signature = (ratio = 1.7, max_steps = 256))]
@@ -5727,6 +5950,82 @@ fn limit(
     .limit(expr, x, z0, dir)
 }
 
+fn find_ctx_for_integral(expr: &Bound<'_, PyAny>, limits: &Bound<'_, PyTuple>) -> Context {
+    if let Ok(e) = expr.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        };
+    }
+    for item in limits.iter() {
+        if let Ok(e) = item.cast::<Expr>() {
+            return Context {
+                inner: Arc::clone(&e.borrow().ctx),
+            };
+        }
+        if let Ok(t) = item.cast::<PyTuple>()
+            && let Ok(first) = t.get_item(0)
+            && let Ok(e) = first.cast::<Expr>()
+        {
+            return Context {
+                inner: Arc::clone(&e.borrow().ctx),
+            };
+        }
+    }
+    default_context()
+}
+
+fn extract_integral_limits(
+    ctx: &Arc<SharedContext>,
+    limits: &Bound<'_, PyTuple>,
+) -> PyResult<Vec<(PyOperand, Option<(PyOperand, PyOperand)>)>> {
+    let mut out = Vec::with_capacity(limits.len());
+    for item in limits.iter() {
+        if let Ok(t) = item.cast::<PyTuple>() {
+            match t.len() {
+                1 => {
+                    let v = t.get_item(0)?;
+                    let v_op = extract_py_operand(ctx, &v)?;
+                    out.push((v_op, None));
+                }
+                3 => {
+                    let v = t.get_item(0)?;
+                    let lo = t.get_item(1)?;
+                    let hi = t.get_item(2)?;
+                    let v_op = extract_py_operand(ctx, &v)?;
+                    let lo_op = extract_py_operand(ctx, &lo)?;
+                    let hi_op = extract_py_operand(ctx, &hi)?;
+                    out.push((v_op, Some((lo_op, hi_op))));
+                }
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "integral limit tuple must be (var,) or (var, lo, hi)",
+                    ));
+                }
+            }
+        } else {
+            let v_op = extract_py_operand(ctx, &item)?;
+            out.push((v_op, None));
+        }
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(name = "Integral", signature = (expr, *limits))]
+fn py_integral(expr: &Bound<'_, PyAny>, limits: &Bound<'_, PyTuple>) -> PyResult<Expr> {
+    find_ctx_for_integral(expr, limits).integral(expr, limits)
+}
+
+#[pyfunction]
+#[pyo3(signature = (expr, *limits, max_steps = None))]
+fn integrate(
+    expr: &Bound<'_, PyAny>,
+    limits: &Bound<'_, PyTuple>,
+    max_steps: Option<usize>,
+) -> PyResult<Expr> {
+    find_ctx_for_integral(expr, limits).integrate(expr, limits, max_steps)
+}
+
 #[pyfunction]
 #[pyo3(signature = (expr, ratio = 1.7, max_steps = 256))]
 fn simplify(expr: &Bound<'_, PyAny>, ratio: f64, max_steps: usize) -> PyResult<Expr> {
@@ -6834,6 +7133,8 @@ fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve, m)?)?;
     m.add_function(wrap_pyfunction!(solveset, m)?)?;
     m.add_function(wrap_pyfunction!(nonlinsolve, m)?)?;
+    m.add_function(wrap_pyfunction!(py_integral, m)?)?;
+    m.add_function(wrap_pyfunction!(integrate, m)?)?;
     m.add("O", m.getattr("Order")?)?;
     m.add("EmptySet", Set { ctx: default_ctx_arc(), repr: PySetRepr::EmptySet })?;
     m.add("Reals", Set { ctx: default_ctx_arc(), repr: PySetRepr::Reals })?;

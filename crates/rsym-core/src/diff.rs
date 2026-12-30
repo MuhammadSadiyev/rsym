@@ -81,6 +81,21 @@ impl Arena {
                     ExprNode::NaryFn { op: NaryOp::RootOf, .. } => {
                         dep_done.insert(id, false);
                     }
+                    ExprNode::NaryFn { op: NaryOp::Integral, args } => {
+                        let slice = self.expr_args(args);
+                        stack.push((id, true));
+                        if slice.len() == 4 {
+                            stack.push((slice[3], false));
+                            stack.push((slice[2], false));
+                            if slice[1] != var {
+                                stack.push((slice[0], false));
+                            }
+                        } else {
+                            for &a in slice {
+                                stack.push((a, false));
+                            }
+                        }
+                    }
                     ExprNode::NaryFn { args, .. } => {
                         stack.push((id, true));
                         for &a in self.expr_args(args) {
@@ -113,6 +128,16 @@ impl Arena {
                     let slice = self.expr_args(args);
                     // Derivative(expr, v1, ...) depends on `var` if `expr` does (conservative).
                     !slice.is_empty() && dep_done[&slice[0]]
+                }
+                ExprNode::NaryFn { op: NaryOp::Integral, args } => {
+                    let slice = self.expr_args(args);
+                    if slice.len() == 4 {
+                        dep_done[&slice[2]]
+                            || dep_done[&slice[3]]
+                            || (slice[1] != var && dep_done[&slice[0]])
+                    } else {
+                        slice.iter().any(|a| dep_done[a])
+                    }
                 }
                 ExprNode::NaryFn { args, .. } => self.expr_args(args).iter().any(|a| dep_done[a]),
                 ExprNode::Add { terms, .. } => {
@@ -178,6 +203,28 @@ impl Arena {
                     }
                     ExprNode::NaryFn { op: NaryOp::RootOf, .. } => {
                         memo.insert(id, zero);
+                    }
+                    ExprNode::NaryFn { op: NaryOp::Integral, args } => {
+                        let slice = self.expr_args(args);
+                        if slice.len() == 2 && slice[1] == var {
+                            // FTC: d/dx Integral(f(x), x) == f(x) without needing child derivs.
+                            memo.insert(id, slice[0]);
+                        } else {
+                            stack.push((id, true));
+                            if slice.len() == 4 {
+                                if depends.contains(&slice[3]) {
+                                    stack.push((slice[3], false));
+                                }
+                                if depends.contains(&slice[2]) {
+                                    stack.push((slice[2], false));
+                                }
+                                if slice[1] != var && depends.contains(&slice[0]) {
+                                    stack.push((slice[0], false));
+                                }
+                            } else if depends.contains(&slice[0]) {
+                                stack.push((slice[0], false));
+                            }
+                        }
                     }
                     ExprNode::NaryFn { args, .. } => {
                         stack.push((id, true));
@@ -333,6 +380,41 @@ impl Arena {
                             self.div(num_expr, den_expr)?
                         }
                         NaryOp::RootOf => zero,
+                        NaryOp::Integral => {
+                            if slice.len() == 2 {
+                                let (f, u) = (slice[0], slice[1]);
+                                if u == var {
+                                    f
+                                } else if depends.contains(&f) {
+                                    self.integral(memo[&f], u, None)?
+                                } else {
+                                    zero
+                                }
+                            } else if slice.len() == 4 {
+                                let (f, u, a, b) = (slice[0], slice[1], slice[2], slice[3]);
+                                let term_hi = if depends.contains(&b) {
+                                    let fb = self.subs(f, &[(u, b)], false)?;
+                                    self.mul(fb, memo[&b])?
+                                } else {
+                                    zero
+                                };
+                                let term_lo = if depends.contains(&a) {
+                                    let fa = self.subs(f, &[(u, a)], false)?;
+                                    self.mul(fa, memo[&a])?
+                                } else {
+                                    zero
+                                };
+                                let term_in = if u != var && depends.contains(&f) {
+                                    self.integral(memo[&f], u, Some((a, b)))?
+                                } else {
+                                    zero
+                                };
+                                let diff_bounds = self.sub(term_hi, term_lo)?;
+                                self.add(diff_bounds, term_in)?
+                            } else {
+                                self.derivative(id, &[var])?
+                            }
+                        }
                         _ => self.derivative(id, &[var])?,
                     }
                 }

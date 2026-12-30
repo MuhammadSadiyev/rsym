@@ -305,6 +305,19 @@ impl Arena {
                 }
                 _ => TriBool::Unknown,
             },
+            ExprNode::NaryFn {
+                op: crate::node::NaryOp::Integral,
+                args,
+            } => {
+                let slice = self.expr_args(args);
+                if slice.len() == 4 {
+                    self.is_real(slice[0])
+                        .and(self.is_real(slice[2]))
+                        .and(self.is_real(slice[3]))
+                } else {
+                    TriBool::Unknown
+                }
+            }
             ExprNode::NaryFn { .. } => TriBool::Unknown,
             _ => TriBool::True,
         }

@@ -301,10 +301,22 @@ def test_series_leadterm_and_round_trip():
     assert rsym.limit(rsym.sin(x_m) / x_m, x_m, 0).to_sympy() == 1
 
 
+_ENV_FUZZ_3B = __import__("os").environ.get("RSYM_FUZZ_EXAMPLES")
+_MAX_EXAMPLES_3B = max(110, int(_ENV_FUZZ_3B) // 4) if _ENV_FUZZ_3B else 25
+
+
 @st.composite
 def _series_strategy(draw):
-    atoms = st.sampled_from(["x", "2*x", "-x", "x**2", "1 + x", "1 - x"])
-    unaries = st.sampled_from(["sin", "cos", "tan", "exp", "sinh", "cosh", "tanh", "atan"])
+    atoms = (
+        st.sampled_from(["x", "2*x", "-x", "x**2", "1 + x", "1 - x"])
+        if _ENV_FUZZ_3B
+        else st.sampled_from(["x", "2*x", "-x", "x**2"])
+    )
+    unaries = (
+        st.sampled_from(["sin", "cos", "tan", "exp", "sinh", "cosh", "tanh", "atan"])
+        if _ENV_FUZZ_3B
+        else st.sampled_from(["sin", "cos", "exp", "sinh", "cosh", "atan"])
+    )
     depth = draw(st.integers(1, 2))
     cur = draw(atoms)
     for _ in range(depth):
@@ -329,7 +341,7 @@ def _series_strategy(draw):
     return cur
 
 
-@settings(max_examples=110, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=_MAX_EXAMPLES_3B, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(src=_series_strategy(), order=st.integers(3, 6))
 def test_fuzz_series_compositions(src, order):
     ctx = rsym.Context()

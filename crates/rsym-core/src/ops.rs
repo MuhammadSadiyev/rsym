@@ -352,6 +352,14 @@ impl Arena {
                                 return Err("RootOf index must be a non-negative integer".into());
                             }
                         }
+                        crate::node::NaryOp::Integral => {
+                            if slice.len() != 2 && slice.len() != 4 {
+                                return Err("Integral must have 2 or 4 args".into());
+                            }
+                            if !matches!(self.node(slice[1]), ExprNode::Symbol(_)) {
+                                return Err("Integral variable must be a Symbol".into());
+                            }
+                        }
                         crate::node::NaryOp::User(_) => {}
                     }
                     for &a in slice {

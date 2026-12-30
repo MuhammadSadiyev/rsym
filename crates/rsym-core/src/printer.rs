@@ -303,13 +303,31 @@ fn write_expr(arena: &Arena, id: ExprId, parent_prec: u8, out: &mut String) {
                 out.push(')');
                 return;
             }
+            if matches!(op, NaryOp::Integral) && (slice.len() == 2 || slice.len() == 4) {
+                out.push_str("Integral(");
+                write_expr(arena, slice[0], 0, out);
+                if slice.len() == 2 {
+                    out.push_str(", ");
+                    write_expr(arena, slice[1], 0, out);
+                } else {
+                    out.push_str(", (");
+                    write_expr(arena, slice[1], 0, out);
+                    out.push_str(", ");
+                    write_expr(arena, slice[2], 0, out);
+                    out.push_str(", ");
+                    write_expr(arena, slice[3], 0, out);
+                    out.push(')');
+                }
+                out.push(')');
+                return;
+            }
             let name = match op {
                 NaryOp::Atan2 => "atan2",
                 NaryOp::Min => "Min",
                 NaryOp::Max => "Max",
                 NaryOp::Derivative => "Derivative",
                 NaryOp::AccumBounds => "AccumBounds",
-                NaryOp::Order | NaryOp::RootOf => unreachable!(),
+                NaryOp::Order | NaryOp::RootOf | NaryOp::Integral => unreachable!(),
                 NaryOp::User(_) => "Func",
             };
             out.push_str(name);

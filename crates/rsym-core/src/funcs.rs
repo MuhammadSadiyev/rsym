@@ -926,4 +926,26 @@ impl Arena {
         self.scratch_args.push(idx_id);
         self.intern_nary_fn_from_scratch(NaryOp::RootOf, mark)
     }
+
+    /// Constructs an unevaluated `Integral(expr, var)` or `Integral(expr, (var, lo, hi))`.
+    pub fn integral(
+        &mut self,
+        expr: ExprId,
+        var: ExprId,
+        limits: Option<(ExprId, ExprId)>,
+    ) -> Result<ExprId, ArenaError> {
+        if !matches!(self.node(var), ExprNode::Symbol(_)) {
+            return Err(ArenaError::InvalidArgument(
+                "Integral variable must be a Symbol".into(),
+            ));
+        }
+        let mark = self.scratch_args.len();
+        self.scratch_args.push(expr);
+        self.scratch_args.push(var);
+        if let Some((lo, hi)) = limits {
+            self.scratch_args.push(lo);
+            self.scratch_args.push(hi);
+        }
+        self.intern_nary_fn_from_scratch(NaryOp::Integral, mark)
+    }
 }

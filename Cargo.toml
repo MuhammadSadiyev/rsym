@@ -7,6 +7,7 @@ members = [
     "crates/rsym-calculus",
     "crates/rsym-simplify",
     "crates/rsym-solvers",
+    "crates/rsym-integrate",
     "crates/rsym-py",
 ]
 

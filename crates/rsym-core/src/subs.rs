@@ -52,6 +52,41 @@ impl Arena {
                     ExprNode::NaryFn { op: NaryOp::RootOf, .. } => {
                         memo.insert(id, id);
                     }
+                    ExprNode::NaryFn { op: NaryOp::Integral, args } => {
+                        let slice = self.expr_args(args).to_vec();
+                        if slice.len() == 4 {
+                            let (f, u, a, b) = (slice[0], slice[1], slice[2], slice[3]);
+                            let na = self.xreplace(a, map)?;
+                            let nb = self.xreplace(b, map)?;
+                            let nf = if map.contains_key(&u) {
+                                let mut filtered = map.clone();
+                                filtered.remove(&u);
+                                self.xreplace(f, &filtered)?
+                            } else {
+                                self.xreplace(f, map)?
+                            };
+                            let rebuilt = if nf == f && na == a && nb == b {
+                                id
+                            } else {
+                                self.integral(nf, u, Some((na, nb)))?
+                            };
+                            memo.insert(id, rebuilt);
+                        } else if slice.len() == 2 {
+                            let (f, u) = (slice[0], slice[1]);
+                            let nf = self.xreplace(f, map)?;
+                            let nu = map.get(&u).copied().unwrap_or(u);
+                            let rebuilt = if !matches!(self.node(nu), ExprNode::Symbol(_)) {
+                                id
+                            } else if nf == f && nu == u {
+                                id
+                            } else {
+                                self.integral(nf, nu, None)?
+                            };
+                            memo.insert(id, rebuilt);
+                        } else {
+                            memo.insert(id, id);
+                        }
+                    }
                     ExprNode::NaryFn { args, .. } => {
                         stack.push((id, true));
                         let start = args.start as usize;
@@ -150,6 +185,7 @@ impl Arena {
                                 self.accum_bounds(new_args[0], new_args[1])?
                             }
                             NaryOp::RootOf => id,
+                            NaryOp::Integral => id,
                             NaryOp::User(_) => {
                                 let mark = self.scratch_args.len();
                                 self.scratch_args.extend_from_slice(&new_args);
@@ -272,6 +308,18 @@ impl Arena {
                 }
                 ExprNode::UnaryFn { arg, .. } => stack.push(arg),
                 ExprNode::NaryFn { op: NaryOp::RootOf, .. } => {}
+                ExprNode::NaryFn { op: NaryOp::Integral, args } => {
+                    let slice = self.expr_args(args);
+                    if slice.len() == 4 {
+                        stack.push(slice[2]);
+                        stack.push(slice[3]);
+                        stack.push(slice[0]);
+                    } else {
+                        for &a in slice {
+                            stack.push(a);
+                        }
+                    }
+                }
                 ExprNode::NaryFn { args, .. } => {
                     for &a in self.expr_args(args) {
                         stack.push(a);
@@ -434,6 +482,46 @@ impl Arena {
                     }
                     ExprNode::NaryFn { op: NaryOp::RootOf, .. } => {
                         memo.insert(id, id);
+                    }
+                    ExprNode::NaryFn { op: NaryOp::Integral, args } => {
+                        let slice = self.expr_args(args).to_vec();
+                        if slice.len() == 4 {
+                            let (f, u, a, b) = (slice[0], slice[1], slice[2], slice[3]);
+                            let na = self.subs_single_compound(a, key, val)?;
+                            let nb = self.subs_single_compound(b, key, val)?;
+                            let nf = if key == u {
+                                f
+                            } else {
+                                self.subs_single_compound(f, key, val)?
+                            };
+                            let rebuilt = if nf == f && na == a && nb == b {
+                                id
+                            } else {
+                                self.integral(nf, u, Some((na, nb)))?
+                            };
+                            memo.insert(id, rebuilt);
+                        } else if slice.len() == 2 {
+                            let (f, u) = (slice[0], slice[1]);
+                            if key == u {
+                                if matches!(self.node(val), ExprNode::Symbol(_)) {
+                                    let nf = self.subs_single_compound(f, key, val)?;
+                                    let rebuilt = self.integral(nf, val, None)?;
+                                    memo.insert(id, rebuilt);
+                                } else {
+                                    memo.insert(id, id);
+                                }
+                            } else {
+                                let nf = self.subs_single_compound(f, key, val)?;
+                                let rebuilt = if nf == f {
+                                    id
+                                } else {
+                                    self.integral(nf, u, None)?
+                                };
+                                memo.insert(id, rebuilt);
+                            }
+                        } else {
+                            memo.insert(id, id);
+                        }
                     }
                     ExprNode::NaryFn { args, .. } => {
                         stack.push((id, true));
@@ -707,6 +795,7 @@ impl Arena {
                                 self.accum_bounds(new_args[0], new_args[1])?
                             }
                             NaryOp::RootOf => id,
+                            NaryOp::Integral => id,
                             NaryOp::User(_) => {
                                 let mark = self.scratch_args.len();
                                 self.scratch_args.extend_from_slice(&new_args);

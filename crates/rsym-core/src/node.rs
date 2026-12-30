@@ -150,6 +150,7 @@ pub enum NaryOp {
     Order,
     AccumBounds,
     RootOf,
+    Integral,
     User(FuncId),
 }
 

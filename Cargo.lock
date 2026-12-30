@@ -585,6 +585,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsym-integrate"
+version = "0.1.0"
+dependencies = [
+ "dashu-int",
+ "dashu-ratio",
+ "rsym-calculus",
+ "rsym-core",
+ "rsym-matrices",
+ "rsym-polys",
+ "rsym-simplify",
+ "rsym-solvers",
+ "rustc-hash",
+]
+
+[[package]]
 name = "rsym-matrices"
 version = "0.1.0"
 dependencies = [
@@ -615,6 +630,7 @@ dependencies = [
  "pyo3",
  "rsym-calculus",
  "rsym-core",
+ "rsym-integrate",
  "rsym-matrices",
  "rsym-polys",
  "rsym-simplify",

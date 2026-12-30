@@ -24,6 +24,23 @@ fn contains_any_var(arena: &Arena, root: ExprId, var_col: &FxHashMap<ExprId, usi
             ExprNode::NaryFn {
                 op: NaryOp::RootOf, ..
             } => {}
+            ExprNode::NaryFn {
+                op: NaryOp::Integral,
+                args,
+            } => {
+                let slice = arena.expr_args(args);
+                if slice.len() == 4 {
+                    let (f, u, a, b) = (slice[0], slice[1], slice[2], slice[3]);
+                    if !var_col.contains_key(&u) && contains_any_var(arena, f, var_col) {
+                        return true;
+                    }
+                    if contains_any_var(arena, a, var_col) || contains_any_var(arena, b, var_col) {
+                        return true;
+                    }
+                } else {
+                    stack.extend_from_slice(slice);
+                }
+            }
             ExprNode::NaryFn { args, .. } => {
                 stack.extend_from_slice(arena.expr_args(args));
             }
