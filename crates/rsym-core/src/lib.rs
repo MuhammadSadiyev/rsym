@@ -2,12 +2,15 @@
 
 pub mod arena;
 pub mod assumptions;
+pub mod diff;
 pub mod error;
+pub mod funcs;
 pub mod node;
 pub mod num;
 pub mod ops;
 pub mod parser;
 pub mod printer;
+pub mod subs;
 
 pub use arena::{Arena, SymbolData};
 pub use assumptions::{AssumptionBits, TriBool};

@@ -611,6 +611,101 @@ impl Arena {
         self.intern_fixed(ExprNode::Pow { base, exp }, flags, ops)
     }
 
+    pub(crate) fn intern_unary_fn_raw(
+        &mut self,
+        op: crate::node::UnaryOp,
+        arg: ExprId,
+    ) -> Result<ExprId, ArenaError> {
+        let am = self.meta[arg.index()];
+        let mut flags = 0;
+        if am.is_commutative() {
+            flags |= FLAG_COMMUTATIVE;
+        }
+        if am.has_float() {
+            flags |= FLAG_HAS_FLOAT;
+        }
+        if am.has_nonfinite() {
+            flags |= FLAG_HAS_NONFINITE;
+        }
+        let ops = 1u32.saturating_add(am.ops);
+        self.intern_fixed(ExprNode::UnaryFn { op, arg }, flags, ops)
+    }
+
+    /// Interns an `NaryFn` node from `self.scratch_args[args_mark..]`.
+    /// Always truncates `self.scratch_args` back to `args_mark` on every exit path.
+    pub(crate) fn intern_nary_fn_from_scratch(
+        &mut self,
+        op: NaryOp,
+        args_mark: usize,
+    ) -> Result<ExprId, ArenaError> {
+        let hash = Self::hash_nary(op, &self.scratch_args[args_mark..]);
+        let nodes = &self.nodes;
+        let arg_pool = &self.expr_args;
+        let scratch = &self.scratch_args[args_mark..];
+        if let Some(&existing) = self.intern_table.find(hash, |&id| {
+            matches!(
+                nodes[id.index()],
+                ExprNode::NaryFn { op: o, args } if o == op && &arg_pool[args.range()] == scratch
+            )
+        }) {
+            self.scratch_args.truncate(args_mark);
+            return Ok(existing);
+        }
+
+        let extra_pool = self.scratch_args.len() - args_mark;
+        if let Err(err) = self.check_budget(1, extra_pool) {
+            self.scratch_args.truncate(args_mark);
+            return Err(err);
+        }
+        let id = match ExprId::try_from_index(self.nodes.len()) {
+            Ok(v) => v,
+            Err(err) => {
+                self.scratch_args.truncate(args_mark);
+                return Err(err);
+            }
+        };
+        let (Ok(start), Ok(len)) = (
+            u32::try_from(self.expr_args.len()),
+            u32::try_from(extra_pool),
+        ) else {
+            self.scratch_args.truncate(args_mark);
+            return Err(ArenaError::PoolOverflow);
+        };
+        self.expr_args
+            .extend_from_slice(&self.scratch_args[args_mark..]);
+        self.scratch_args.truncate(args_mark);
+
+        let span = Span { start, len };
+        let mut all_comm = true;
+        let mut has_float = false;
+        let mut has_nonfinite = false;
+        let mut ops = 1u32;
+        for &a in &self.expr_args[span.range()] {
+            let am = self.meta[a.index()];
+            all_comm &= am.is_commutative();
+            has_float |= am.has_float();
+            has_nonfinite |= am.has_nonfinite();
+            ops = ops.saturating_add(am.ops);
+        }
+        let mut flags = 0;
+        if all_comm {
+            flags |= FLAG_COMMUTATIVE;
+        }
+        if has_float {
+            flags |= FLAG_HAS_FLOAT;
+        }
+        if has_nonfinite {
+            flags |= FLAG_HAS_NONFINITE;
+        }
+
+        self.nodes.push(ExprNode::NaryFn { op, args: span });
+        self.meta.push(ExprMeta::new(hash, flags, ops));
+        let meta_ref = &self.meta;
+        self.intern_table
+            .insert_unique(hash, id, |&other| meta_ref[other.index()].hash);
+        Ok(id)
+    }
+
     #[inline]
     pub fn intern_int(&mut self, value: i64) -> Result<ExprId, ArenaError> {
         let flags = FLAG_COMMUTATIVE | FLAG_NUMBER | FLAG_ATOM;
@@ -724,6 +819,7 @@ impl Arena {
         name: &str,
         assumptions: AssumptionBits,
     ) -> Result<ExprId, ArenaError> {
+        let assumptions = assumptions.with_closure();
         let mut flags = FLAG_ATOM;
         if assumptions.is_commutative() {
             flags |= FLAG_COMMUTATIVE;

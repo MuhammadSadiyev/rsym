@@ -1,0 +1,456 @@
+//! Iterative post-order DAG differentiation (`O(|V|)` memoized, comm & non-comm safe).
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::arena::Arena;
+use crate::error::ArenaError;
+use crate::node::{ExprId, ExprNode, NaryOp, UnaryOp};
+use crate::num;
+
+impl Arena {
+    /// Differentiates `root` `order` times with respect to symbol `var`.
+    pub fn diff_n(
+        &mut self,
+        root: ExprId,
+        var: ExprId,
+        order: usize,
+    ) -> Result<ExprId, ArenaError> {
+        if !matches!(self.node(var), ExprNode::Symbol(_)) {
+            return Err(ArenaError::InvalidArgument(
+                "diff variable must be a Symbol".into(),
+            ));
+        }
+        let mut cur = root;
+        for _ in 0..order {
+            cur = self.diff(cur, var)?;
+            if num::is_exact_zero(self, cur) {
+                break;
+            }
+        }
+        Ok(cur)
+    }
+
+    /// Differentiates `root` with respect to symbol `var` using two iterative passes:
+    /// 1. Dependency set (`depends`) marking sub-DAGs containing `var`.
+    /// 2. Post-order memoized differentiation skipping all independent sub-DAGs in `O(1)`.
+    pub fn diff(&mut self, root: ExprId, var: ExprId) -> Result<ExprId, ArenaError> {
+        if !matches!(self.node(var), ExprNode::Symbol(_)) {
+            return Err(ArenaError::InvalidArgument(
+                "diff variable must be a Symbol".into(),
+            ));
+        }
+
+        // Pass 1: iterative dependency analysis.
+        let mut dep_done: FxHashMap<ExprId, bool> = FxHashMap::default();
+        let mut stack: Vec<(ExprId, bool)> = vec![(root, false)];
+        while let Some((id, visited)) = stack.pop() {
+            if dep_done.contains_key(&id) {
+                continue;
+            }
+            if id == var {
+                dep_done.insert(id, true);
+                continue;
+            }
+            if !visited {
+                match *self.node(id) {
+                    ExprNode::Int(_)
+                    | ExprNode::Rat { .. }
+                    | ExprNode::BigInt(_)
+                    | ExprNode::BigRat(_)
+                    | ExprNode::Float64(_)
+                    | ExprNode::Const(_)
+                    | ExprNode::Symbol(_) => {
+                        dep_done.insert(id, false);
+                    }
+                    ExprNode::Pow { base, exp } => {
+                        stack.push((id, true));
+                        stack.push((exp, false));
+                        stack.push((base, false));
+                    }
+                    ExprNode::UnaryFn { arg, .. } => {
+                        stack.push((id, true));
+                        stack.push((arg, false));
+                    }
+                    ExprNode::NaryFn { args, .. } => {
+                        stack.push((id, true));
+                        for &a in self.expr_args(args) {
+                            stack.push((a, false));
+                        }
+                    }
+                    ExprNode::Add { terms, .. } => {
+                        stack.push((id, true));
+                        for t in self.add_terms(terms) {
+                            stack.push((t.term, false));
+                        }
+                    }
+                    ExprNode::Mul { comm, noncomm, .. } => {
+                        stack.push((id, true));
+                        for p in self.pow_terms(comm) {
+                            stack.push((p.base, false));
+                            stack.push((p.exp, false));
+                        }
+                        for &nc in self.expr_args(noncomm) {
+                            stack.push((nc, false));
+                        }
+                    }
+                }
+                continue;
+            }
+            let dep = match *self.node(id) {
+                ExprNode::Pow { base, exp } => dep_done[&base] || dep_done[&exp],
+                ExprNode::UnaryFn { arg, .. } => dep_done[&arg],
+                ExprNode::NaryFn { op: NaryOp::Derivative, args } => {
+                    let slice = self.expr_args(args);
+                    // Derivative(expr, v1, ...) depends on `var` if `expr` does (conservative).
+                    !slice.is_empty() && dep_done[&slice[0]]
+                }
+                ExprNode::NaryFn { args, .. } => self.expr_args(args).iter().any(|a| dep_done[a]),
+                ExprNode::Add { terms, .. } => {
+                    self.add_terms(terms).iter().any(|t| dep_done[&t.term])
+                }
+                ExprNode::Mul { comm, noncomm, .. } => {
+                    self.pow_terms(comm)
+                        .iter()
+                        .any(|p| dep_done[&p.base] || dep_done[&p.exp])
+                        || self.expr_args(noncomm).iter().any(|nc| dep_done[nc])
+                }
+                _ => false,
+            };
+            dep_done.insert(id, dep);
+        }
+
+        if !dep_done[&root] {
+            return self.intern_int(0);
+        }
+
+        let depends: FxHashSet<ExprId> = dep_done
+            .into_iter()
+            .filter_map(|(k, v)| if v { Some(k) } else { None })
+            .collect();
+
+        // Pass 2: iterative post-order DAG differentiation with memoization.
+        let mut memo: FxHashMap<ExprId, ExprId> = FxHashMap::default();
+        let mut stack: Vec<(ExprId, bool)> = vec![(root, false)];
+        let zero = self.intern_int(0)?;
+        let one = self.intern_int(1)?;
+
+        while let Some((id, visited)) = stack.pop() {
+            if memo.contains_key(&id) {
+                continue;
+            }
+            if !depends.contains(&id) {
+                memo.insert(id, zero);
+                continue;
+            }
+            if id == var {
+                memo.insert(id, one);
+                continue;
+            }
+            if !visited {
+                match *self.node(id) {
+                    ExprNode::Pow { base, exp } => {
+                        stack.push((id, true));
+                        if depends.contains(&exp) {
+                            stack.push((exp, false));
+                        }
+                        if depends.contains(&base) {
+                            stack.push((base, false));
+                        }
+                    }
+                    ExprNode::UnaryFn { arg, .. } => {
+                        stack.push((id, true));
+                        stack.push((arg, false));
+                    }
+                    ExprNode::NaryFn { args, .. } => {
+                        stack.push((id, true));
+                        for &a in self.expr_args(args) {
+                            if depends.contains(&a) {
+                                stack.push((a, false));
+                            }
+                        }
+                    }
+                    ExprNode::Add { terms, .. } => {
+                        stack.push((id, true));
+                        for t in self.add_terms(terms) {
+                            if depends.contains(&t.term) {
+                                stack.push((t.term, false));
+                            }
+                        }
+                    }
+                    ExprNode::Mul { comm, noncomm, .. } => {
+                        stack.push((id, true));
+                        for p in self.pow_terms(comm) {
+                            if depends.contains(&p.base) {
+                                stack.push((p.base, false));
+                            }
+                            if depends.contains(&p.exp) {
+                                stack.push((p.exp, false));
+                            }
+                        }
+                        for &nc in self.expr_args(noncomm) {
+                            if depends.contains(&nc) {
+                                stack.push((nc, false));
+                            }
+                        }
+                    }
+                    _ => {
+                        memo.insert(id, zero);
+                    }
+                }
+                continue;
+            }
+
+            let d_id = match *self.node(id) {
+                ExprNode::Add { terms, .. } => {
+                    let slice = self.add_terms(terms).to_vec();
+                    let mut sum_args = Vec::with_capacity(slice.len());
+                    for t in slice {
+                        if !depends.contains(&t.term) {
+                            continue;
+                        }
+                        let dt = memo[&t.term];
+                        if num::is_exact_zero(self, dt) {
+                            continue;
+                        }
+                        sum_args.push(self.mul(t.coeff, dt)?);
+                    }
+                    self.add_many(&sum_args)?
+                }
+                ExprNode::Mul {
+                    coeff,
+                    comm,
+                    noncomm,
+                } => {
+                    let c_terms = self.pow_terms(comm).to_vec();
+                    let nc_terms = self.expr_args(noncomm).to_vec();
+
+                    // Build materialized factor list for commutative factors.
+                    let mut c_factors = Vec::with_capacity(c_terms.len());
+                    for &p in &c_terms {
+                        let f = if num::is_exact_one(self, p.exp) {
+                            p.base
+                        } else {
+                            self.intern_pow_raw(p.base, p.exp)?
+                        };
+                        c_factors.push((p, f));
+                    }
+
+                    let mut sum_args = Vec::with_capacity(c_terms.len() + nc_terms.len());
+
+                    // Commutative factor derivatives (preserving full noncomm product order!).
+                    for i in 0..c_factors.len() {
+                        let (p, _) = c_factors[i];
+                        let df = self.diff_pow_parts(p.base, p.exp, &depends, &memo, var)?;
+                        if num::is_exact_zero(self, df) {
+                            continue;
+                        }
+                        let mut prod = Vec::with_capacity(1 + c_factors.len() + nc_terms.len());
+                        if !num::is_exact_one(self, coeff) {
+                            prod.push(coeff);
+                        }
+                        for (j, &(_, fj)) in c_factors.iter().enumerate() {
+                            if j != i {
+                                prod.push(fj);
+                            }
+                        }
+                        prod.push(df);
+                        prod.extend_from_slice(&nc_terms);
+                        sum_args.push(self.mul_many(&prod)?);
+                    }
+
+                    // Non-commutative factor derivatives (strict left-to-right order!).
+                    for i in 0..nc_terms.len() {
+                        let nc = nc_terms[i];
+                        if !depends.contains(&nc) {
+                            continue;
+                        }
+                        let dnc = memo[&nc];
+                        if num::is_exact_zero(self, dnc) {
+                            continue;
+                        }
+                        let mut prod = Vec::with_capacity(1 + c_factors.len() + nc_terms.len());
+                        if !num::is_exact_one(self, coeff) {
+                            prod.push(coeff);
+                        }
+                        for &(_, fj) in &c_factors {
+                            prod.push(fj);
+                        }
+                        for (j, &ncj) in nc_terms.iter().enumerate() {
+                            if j == i {
+                                prod.push(dnc);
+                            } else {
+                                prod.push(ncj);
+                            }
+                        }
+                        sum_args.push(self.mul_many(&prod)?);
+                    }
+
+                    self.add_many(&sum_args)?
+                }
+                ExprNode::Pow { base, exp } => {
+                    self.diff_pow_parts(base, exp, &depends, &memo, var)?
+                }
+                ExprNode::UnaryFn { op, arg } => {
+                    let du = memo[&arg];
+                    if num::is_exact_zero(self, du) {
+                        zero
+                    } else {
+                        self.diff_unary(op, arg, du, id, var)?
+                    }
+                }
+                ExprNode::NaryFn { op, args } => {
+                    let slice = self.expr_args(args).to_vec();
+                    match op {
+                        NaryOp::Atan2 if slice.len() == 2 => {
+                            let (y, x) = (slice[0], slice[1]);
+                            let dy = if depends.contains(&y) { memo[&y] } else { zero };
+                            let dx = if depends.contains(&x) { memo[&x] } else { zero };
+                            let t1 = self.mul(x, dy)?;
+                            let t2 = self.mul(y, dx)?;
+                            let num_expr = self.sub(t1, t2)?;
+                            let two = self.intern_int(2)?;
+                            let x2 = self.pow(x, two)?;
+                            let y2 = self.pow(y, two)?;
+                            let den_expr = self.add(x2, y2)?;
+                            self.div(num_expr, den_expr)?
+                        }
+                        _ => self.derivative(id, &[var])?,
+                    }
+                }
+                _ => zero,
+            };
+
+            memo.insert(id, d_id);
+        }
+
+        Ok(memo[&root])
+    }
+
+    fn diff_pow_parts(
+        &mut self,
+        base: ExprId,
+        exp: ExprId,
+        depends: &FxHashSet<ExprId>,
+        memo: &FxHashMap<ExprId, ExprId>,
+        var: ExprId,
+    ) -> Result<ExprId, ArenaError> {
+        let base_dep = depends.contains(&base);
+        let exp_dep = depends.contains(&exp);
+        if !base_dep && !exp_dep {
+            return self.intern_int(0);
+        }
+
+        let df = if base_dep { memo[&base] } else { self.intern_int(0)? };
+        let dg = if exp_dep { memo[&exp] } else { self.intern_int(0)? };
+
+        // Non-commutative power rule: `d(A**3) = dA*A**2 + A*dA*A + A**2*dA`.
+        if !self.is_commutative(base) {
+            if !exp_dep
+                && let Some(n) = num::as_i64(self, exp)
+                && n.unsigned_abs() <= 256
+            {
+                if n > 0 {
+                    let mut terms = Vec::with_capacity(n as usize);
+                    for k in 0..n {
+                        let left_e = self.intern_int(k)?;
+                        let right_e = self.intern_int(n - 1 - k)?;
+                        let left = self.pow(base, left_e)?;
+                        let right = self.pow(base, right_e)?;
+                        terms.push(self.mul_many(&[left, df, right])?);
+                    }
+                    return self.add_many(&terms);
+                } else if n < 0 {
+                    let m = -n;
+                    let mut terms = Vec::with_capacity(m as usize);
+                    for k in 0..m {
+                        let left_e = self.intern_int(-(k + 1))?;
+                        let right_e = self.intern_int(-(m - k))?;
+                        let left = self.pow(base, left_e)?;
+                        let right = self.pow(base, right_e)?;
+                        terms.push(self.mul_many(&[left, df, right])?);
+                    }
+                    let sum = self.add_many(&terms)?;
+                    return self.neg(sum);
+                }
+            }
+            let pow_id = self.pow(base, exp)?;
+            return self.derivative(pow_id, &[var]);
+        }
+
+        // Commutative power rule: when `exp` is constant, NEVER emit `log(base)`.
+        if !exp_dep {
+            let one = self.intern_int(1)?;
+            let em1 = self.sub(exp, one)?;
+            let p = self.pow(base, em1)?;
+            return self.mul_many(&[exp, p, df]);
+        }
+
+        let fg = self.pow(base, exp)?;
+        let ln_f = self.log(base)?;
+        if !base_dep {
+            return self.mul_many(&[fg, ln_f, dg]);
+        }
+
+        let t1 = self.mul(dg, ln_f)?;
+        let df_over_f = self.div(df, base)?;
+        let t2 = self.mul(exp, df_over_f)?;
+        let sum = self.add(t1, t2)?;
+        self.mul(fg, sum)
+    }
+
+    fn diff_unary(
+        &mut self,
+        op: UnaryOp,
+        arg: ExprId,
+        du: ExprId,
+        whole: ExprId,
+        var: ExprId,
+    ) -> Result<ExprId, ArenaError> {
+        let one = self.intern_int(1)?;
+        let two = self.intern_int(2)?;
+        let neg_half = self.intern_rat(-1, 2)?;
+        let d_outer = match op {
+            UnaryOp::Sin => self.cos(arg)?,
+            UnaryOp::Cos => {
+                let s = self.sin(arg)?;
+                self.neg(s)?
+            }
+            UnaryOp::Tan => {
+                let t = self.tan(arg)?;
+                let t2 = self.pow(t, two)?;
+                self.add(one, t2)?
+            }
+            UnaryOp::Exp => whole,
+            UnaryOp::Log => {
+                let neg_one = self.intern_int(-1)?;
+                self.pow(arg, neg_one)?
+            }
+            UnaryOp::Abs => return self.derivative(whole, &[var]),
+            UnaryOp::Sinh => self.cosh(arg)?,
+            UnaryOp::Cosh => self.sinh(arg)?,
+            UnaryOp::Tanh => {
+                let th = self.tanh(arg)?;
+                let th2 = self.pow(th, two)?;
+                self.sub(one, th2)?
+            }
+            UnaryOp::Asin => {
+                let u2 = self.pow(arg, two)?;
+                let inside = self.sub(one, u2)?;
+                self.pow(inside, neg_half)?
+            }
+            UnaryOp::Acos => {
+                let u2 = self.pow(arg, two)?;
+                let inside = self.sub(one, u2)?;
+                let r = self.pow(inside, neg_half)?;
+                self.neg(r)?
+            }
+            UnaryOp::Atan => {
+                let u2 = self.pow(arg, two)?;
+                let den = self.add(one, u2)?;
+                let neg_one = self.intern_int(-1)?;
+                self.pow(den, neg_one)?
+            }
+        };
+        self.mul(d_outer, du)
+    }
+}

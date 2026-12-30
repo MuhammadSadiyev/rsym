@@ -1,13 +1,10 @@
 //! PyO3 bindings for `rsym`.
 //!
-//! Deadlock-free memory & concurrency model (ADR-001 Rev 2 + Week 1 hardening):
-//! - Each [`Context`] owns a [`SharedContext`] with TWO strictly ordered locks:
-//!   1. `state: Mutex<PyContext>` (Arena + live root table)
-//!   2. `pending_frees: Mutex<Vec<u32>>` (deferred slot recycle queue)
+//! Deadlock-free memory & concurrency model (ADR-001 Rev 2 + Week 1/2):
+//! - `SharedContext` holds two strictly ordered locks: `state -> pending_frees`.
 //! - `Expr::drop` ONLY locks `pending_frees` — it NEVER locks `state`.
-//! - Lock order is strictly `state -> pending_frees` (never reversed => no self-deadlock).
 //! - ZERO Python C-API calls execute while holding `state`:
-//!   - `to_sympy` snapshots the DAG into an owned `Vec<SnapNode>`, drops `state`, then builds SymPy objects.
+//!   - `to_sympy` snapshots the DAG iteratively into an owned `Vec<SnapNode>`, drops `state`, then builds SymPy objects.
 //!   - `from_sympy` walks the SymPy tree into an owned `Vec<PyAstNode>`, then locks `state` once to lower.
 
 use std::collections::hash_map::DefaultHasher;
@@ -23,7 +20,8 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PyTuple};
 use rsym_core::{
-    Arena, ArenaError, AssumptionBits, ExprId, ExprMeta, ExprNode, MathConst, TriBool, num, parser,
+    Arena, ArenaError, AssumptionBits, ExprId, ExprMeta, ExprNode, MathConst, NaryOp, TriBool,
+    UnaryOp, num, parser,
 };
 use rustc_hash::FxHashMap;
 
@@ -142,6 +140,61 @@ fn default_ctx_arc() -> Arc<SharedContext> {
     Arc::clone(DEFAULT_CTX.get_or_init(|| Arc::new(SharedContext::new(None, None))))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_assumptions(
+    commutative: Option<bool>,
+    real: Option<bool>,
+    positive: Option<bool>,
+    nonnegative: Option<bool>,
+    negative: Option<bool>,
+    zero: Option<bool>,
+    integer: Option<bool>,
+    rational: Option<bool>,
+    even: Option<bool>,
+    odd: Option<bool>,
+    finite: Option<bool>,
+    infinite: Option<bool>,
+) -> AssumptionBits {
+    let mut a = AssumptionBits::default_symbol();
+    if let Some(v) = commutative {
+        a = a.with_commutative(TriBool::from_bool(v));
+    }
+    if let Some(v) = real {
+        a = a.with_real(TriBool::from_bool(v));
+    }
+    if let Some(v) = positive {
+        a = a.with_positive(TriBool::from_bool(v));
+    }
+    if let Some(v) = nonnegative {
+        a = a.with_nonnegative(TriBool::from_bool(v));
+    }
+    if let Some(v) = negative {
+        a = a.with_negative(TriBool::from_bool(v));
+    }
+    if let Some(v) = zero {
+        a = a.with_zero(TriBool::from_bool(v));
+    }
+    if let Some(v) = integer {
+        a = a.with_integer(TriBool::from_bool(v));
+    }
+    if let Some(v) = rational {
+        a = a.with_rational(TriBool::from_bool(v));
+    }
+    if let Some(v) = even {
+        a = a.with_even(TriBool::from_bool(v));
+    }
+    if let Some(v) = odd {
+        a = a.with_odd(TriBool::from_bool(v));
+    }
+    if let Some(v) = finite {
+        a = a.with_finite(TriBool::from_bool(v));
+    }
+    if let Some(v) = infinite {
+        a = a.with_infinite(TriBool::from_bool(v));
+    }
+    a.with_closure()
+}
+
 /// Owned operand extracted from Python BEFORE acquiring `SharedContext::state`.
 enum PyOperand {
     Slot(u32),
@@ -191,6 +244,32 @@ fn intern_operand(guard: &mut PyContext, op: PyOperand) -> Result<ExprId, ArenaE
     }
 }
 
+fn extract_pairs(
+    ctx_arc: &Arc<SharedContext>,
+    mapping: &Bound<'_, PyAny>,
+) -> PyResult<Vec<(PyOperand, PyOperand)>> {
+    let mut out = Vec::new();
+    if let Ok(dict) = mapping.cast::<PyDict>() {
+        out.reserve(dict.len());
+        for (k, v) in dict.iter() {
+            out.push((extract_py_operand(ctx_arc, &k)?, extract_py_operand(ctx_arc, &v)?));
+        }
+        return Ok(out);
+    }
+    for item in mapping.try_iter()? {
+        let pair = item?;
+        let mut it = pair.try_iter()?;
+        let k = it
+            .next()
+            .ok_or_else(|| PyValueError::new_err("substitution pair missing key"))??;
+        let v = it
+            .next()
+            .ok_or_else(|| PyValueError::new_err("substitution pair missing value"))??;
+        out.push((extract_py_operand(ctx_arc, &k)?, extract_py_operand(ctx_arc, &v)?));
+    }
+    Ok(out)
+}
+
 /// Owned snapshot node extracted under `state` lock so SymPy construction runs lock-free.
 enum SnapNode {
     Int(i64),
@@ -199,124 +278,173 @@ enum SnapNode {
     BigRat(String, String),
     Float64(f64),
     Const(MathConst),
-    Symbol { name: String, commutative: bool },
+    Symbol { name: String, assumptions: AssumptionBits },
     Pow(u32, u32),
     Mul(Vec<u32>),
     Add(Vec<u32>),
+    UnaryFn(UnaryOp, u32),
+    NaryFn(NaryOp, Vec<u32>),
 }
 
-fn snapshot_dag(
-    arena: &Arena,
-    root: ExprId,
-    memo: &mut FxHashMap<ExprId, u32>,
-    out: &mut Vec<SnapNode>,
-) -> PyResult<u32> {
-    if let Some(&idx) = memo.get(&root) {
-        return Ok(idx);
-    }
+/// Iterative post-order DAG snapshot (stack-overflow-safe on arbitrarily deep DAGs).
+fn snapshot_dag_iter(arena: &Arena, root: ExprId) -> (Vec<SnapNode>, u32) {
+    let mut memo: FxHashMap<ExprId, u32> = FxHashMap::default();
+    let mut out: Vec<SnapNode> = Vec::new();
+    let mut stack: Vec<(ExprId, bool)> = vec![(root, false)];
 
-    let snap = match *arena.node(root) {
-        ExprNode::Int(v) => SnapNode::Int(v),
-        ExprNode::Rat { num, den } => SnapNode::Rat(num, den.get()),
-        ExprNode::BigInt(bid) => SnapNode::BigInt(arena.big_int(bid).to_string()),
-        ExprNode::BigRat(rid) => {
-            let r = arena.big_rat(rid);
-            SnapNode::BigRat(r.numerator().to_string(), r.denominator().to_string())
+    while let Some((id, visited)) = stack.pop() {
+        if memo.contains_key(&id) {
+            continue;
         }
-        ExprNode::Float64(bits) => SnapNode::Float64(f64::from_bits(bits)),
-        ExprNode::Const(c) => SnapNode::Const(c),
-        ExprNode::Symbol(sid) => {
-            let data = arena.symbol_data(sid);
-            SnapNode::Symbol {
-                name: data.name.to_string(),
-                commutative: data.assumptions.is_commutative(),
-            }
-        }
-        ExprNode::Pow { base, exp } => {
-            let b = snapshot_dag(arena, base, memo, out)?;
-            let e = snapshot_dag(arena, exp, memo, out)?;
-            SnapNode::Pow(b, e)
-        }
-        ExprNode::Mul {
-            coeff,
-            comm,
-            noncomm,
-        } => {
-            let mut args = Vec::with_capacity(1 + comm.len as usize + noncomm.len as usize);
-            if !num::is_exact_one(arena, coeff) {
-                args.push(snapshot_dag(arena, coeff, memo, out)?);
-            }
-            for p in arena.pow_terms(comm) {
-                if num::is_exact_one(arena, p.exp) {
-                    args.push(snapshot_dag(arena, p.base, memo, out)?);
-                } else {
-                    let b = snapshot_dag(arena, p.base, memo, out)?;
-                    let e = snapshot_dag(arena, p.exp, memo, out)?;
-                    let pow_idx = out.len() as u32;
-                    out.push(SnapNode::Pow(b, e));
-                    args.push(pow_idx);
+        if !visited {
+            match *arena.node(id) {
+                ExprNode::Int(_)
+                | ExprNode::Rat { .. }
+                | ExprNode::BigInt(_)
+                | ExprNode::BigRat(_)
+                | ExprNode::Float64(_)
+                | ExprNode::Const(_)
+                | ExprNode::Symbol(_) => {
+                    stack.push((id, true));
                 }
-            }
-            for &nc in arena.expr_args(noncomm) {
-                args.push(snapshot_dag(arena, nc, memo, out)?);
-            }
-            SnapNode::Mul(args)
-        }
-        ExprNode::Add { coeff, terms } => {
-            let mut args = Vec::with_capacity(1 + terms.len as usize);
-            if !num::is_exact_zero(arena, coeff) {
-                args.push(snapshot_dag(arena, coeff, memo, out)?);
-            }
-            for t in arena.add_terms(terms) {
-                if num::is_exact_one(arena, t.coeff) {
-                    args.push(snapshot_dag(arena, t.term, memo, out)?);
-                } else if let ExprNode::Mul {
-                    coeff: mc,
+                ExprNode::Pow { base, exp } => {
+                    stack.push((id, true));
+                    stack.push((exp, false));
+                    stack.push((base, false));
+                }
+                ExprNode::UnaryFn { arg, .. } => {
+                    stack.push((id, true));
+                    stack.push((arg, false));
+                }
+                ExprNode::NaryFn { args, .. } => {
+                    stack.push((id, true));
+                    for &a in arena.expr_args(args).iter().rev() {
+                        stack.push((a, false));
+                    }
+                }
+                ExprNode::Add { coeff, terms } => {
+                    stack.push((id, true));
+                    for t in arena.add_terms(terms).iter().rev() {
+                        stack.push((t.term, false));
+                        stack.push((t.coeff, false));
+                    }
+                    stack.push((coeff, false));
+                }
+                ExprNode::Mul {
+                    coeff,
                     comm,
                     noncomm,
-                } = *arena.node(t.term)
-                    && num::is_exact_one(arena, mc)
-                {
-                    let mut margs = Vec::with_capacity(1 + comm.len as usize + noncomm.len as usize);
-                    margs.push(snapshot_dag(arena, t.coeff, memo, out)?);
-                    for p in arena.pow_terms(comm) {
-                        if num::is_exact_one(arena, p.exp) {
-                            margs.push(snapshot_dag(arena, p.base, memo, out)?);
-                        } else {
-                            let b = snapshot_dag(arena, p.base, memo, out)?;
-                            let e = snapshot_dag(arena, p.exp, memo, out)?;
-                            let pow_idx = out.len() as u32;
-                            out.push(SnapNode::Pow(b, e));
-                            margs.push(pow_idx);
-                        }
+                } => {
+                    stack.push((id, true));
+                    for &nc in arena.expr_args(noncomm).iter().rev() {
+                        stack.push((nc, false));
                     }
-                    for &nc in arena.expr_args(noncomm) {
-                        margs.push(snapshot_dag(arena, nc, memo, out)?);
+                    for p in arena.pow_terms(comm).iter().rev() {
+                        stack.push((p.exp, false));
+                        stack.push((p.base, false));
                     }
-                    let mul_idx = out.len() as u32;
-                    out.push(SnapNode::Mul(margs));
-                    args.push(mul_idx);
-                } else {
-                    let c = snapshot_dag(arena, t.coeff, memo, out)?;
-                    let u = snapshot_dag(arena, t.term, memo, out)?;
-                    let mul_idx = out.len() as u32;
-                    out.push(SnapNode::Mul(vec![c, u]));
-                    args.push(mul_idx);
+                    stack.push((coeff, false));
                 }
             }
-            SnapNode::Add(args)
+            continue;
         }
-        ExprNode::UnaryFn { .. } | ExprNode::NaryFn { .. } => {
-            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "function node to_sympy conversion lands in Week 2",
-            ));
-        }
-    };
 
-    let idx = out.len() as u32;
-    out.push(snap);
-    memo.insert(root, idx);
-    Ok(idx)
+        let snap = match *arena.node(id) {
+            ExprNode::Int(v) => SnapNode::Int(v),
+            ExprNode::Rat { num, den } => SnapNode::Rat(num, den.get()),
+            ExprNode::BigInt(bid) => SnapNode::BigInt(arena.big_int(bid).to_string()),
+            ExprNode::BigRat(rid) => {
+                let r = arena.big_rat(rid);
+                SnapNode::BigRat(r.numerator().to_string(), r.denominator().to_string())
+            }
+            ExprNode::Float64(bits) => SnapNode::Float64(f64::from_bits(bits)),
+            ExprNode::Const(c) => SnapNode::Const(c),
+            ExprNode::Symbol(sid) => {
+                let data = arena.symbol_data(sid);
+                SnapNode::Symbol {
+                    name: data.name.to_string(),
+                    assumptions: data.assumptions,
+                }
+            }
+            ExprNode::Pow { base, exp } => SnapNode::Pow(memo[&base], memo[&exp]),
+            ExprNode::UnaryFn { op, arg } => SnapNode::UnaryFn(op, memo[&arg]),
+            ExprNode::NaryFn { op, args } => {
+                let mapped = arena.expr_args(args).iter().map(|a| memo[a]).collect();
+                SnapNode::NaryFn(op, mapped)
+            }
+            ExprNode::Mul {
+                coeff,
+                comm,
+                noncomm,
+            } => {
+                let mut args = Vec::with_capacity(1 + comm.len as usize + noncomm.len as usize);
+                if !num::is_exact_one(arena, coeff) {
+                    args.push(memo[&coeff]);
+                }
+                for p in arena.pow_terms(comm) {
+                    if num::is_exact_one(arena, p.exp) {
+                        args.push(memo[&p.base]);
+                    } else {
+                        let pow_idx = out.len() as u32;
+                        out.push(SnapNode::Pow(memo[&p.base], memo[&p.exp]));
+                        args.push(pow_idx);
+                    }
+                }
+                for &nc in arena.expr_args(noncomm) {
+                    args.push(memo[&nc]);
+                }
+                SnapNode::Mul(args)
+            }
+            ExprNode::Add { coeff, terms } => {
+                let mut args = Vec::with_capacity(1 + terms.len as usize);
+                if !num::is_exact_zero(arena, coeff) {
+                    args.push(memo[&coeff]);
+                }
+                for t in arena.add_terms(terms) {
+                    if num::is_exact_one(arena, t.coeff) {
+                        args.push(memo[&t.term]);
+                    } else if let ExprNode::Mul {
+                        coeff: mc,
+                        comm,
+                        noncomm,
+                    } = *arena.node(t.term)
+                        && num::is_exact_one(arena, mc)
+                    {
+                        let mut margs =
+                            Vec::with_capacity(1 + comm.len as usize + noncomm.len as usize);
+                        margs.push(memo[&t.coeff]);
+                        for p in arena.pow_terms(comm) {
+                            if num::is_exact_one(arena, p.exp) {
+                                margs.push(memo[&p.base]);
+                            } else {
+                                let pow_idx = out.len() as u32;
+                                out.push(SnapNode::Pow(memo[&p.base], memo[&p.exp]));
+                                margs.push(pow_idx);
+                            }
+                        }
+                        for &nc in arena.expr_args(noncomm) {
+                            margs.push(memo[&nc]);
+                        }
+                        let mul_idx = out.len() as u32;
+                        out.push(SnapNode::Mul(margs));
+                        args.push(mul_idx);
+                    } else {
+                        let mul_idx = out.len() as u32;
+                        out.push(SnapNode::Mul(vec![memo[&t.coeff], memo[&t.term]]));
+                        args.push(mul_idx);
+                    }
+                }
+                SnapNode::Add(args)
+            }
+        };
+
+        let idx = out.len() as u32;
+        out.push(snap);
+        memo.insert(id, idx);
+    }
+
+    let root_idx = memo[&root];
+    (out, root_idx)
 }
 
 struct SymPySingletons<'py> {
@@ -327,6 +455,22 @@ struct SymPySingletons<'py> {
     rational_cls: Bound<'py, PyAny>,
     float_cls: Bound<'py, PyAny>,
     symbol_cls: Bound<'py, PyAny>,
+    sin_cls: Bound<'py, PyAny>,
+    cos_cls: Bound<'py, PyAny>,
+    tan_cls: Bound<'py, PyAny>,
+    exp_cls: Bound<'py, PyAny>,
+    log_cls: Bound<'py, PyAny>,
+    abs_cls: Bound<'py, PyAny>,
+    sinh_cls: Bound<'py, PyAny>,
+    cosh_cls: Bound<'py, PyAny>,
+    tanh_cls: Bound<'py, PyAny>,
+    asin_cls: Bound<'py, PyAny>,
+    acos_cls: Bound<'py, PyAny>,
+    atan_cls: Bound<'py, PyAny>,
+    atan2_cls: Bound<'py, PyAny>,
+    min_cls: Bound<'py, PyAny>,
+    max_cls: Bound<'py, PyAny>,
+    deriv_cls: Bound<'py, PyAny>,
     s_i: Bound<'py, PyAny>,
     s_pi: Bound<'py, PyAny>,
     s_e: Bound<'py, PyAny>,
@@ -348,6 +492,22 @@ impl<'py> SymPySingletons<'py> {
             rational_cls: sympy.getattr("Rational")?,
             float_cls: sympy.getattr("Float")?,
             symbol_cls: sympy.getattr("Symbol")?,
+            sin_cls: sympy.getattr("sin")?,
+            cos_cls: sympy.getattr("cos")?,
+            tan_cls: sympy.getattr("tan")?,
+            exp_cls: sympy.getattr("exp")?,
+            log_cls: sympy.getattr("log")?,
+            abs_cls: sympy.getattr("Abs")?,
+            sinh_cls: sympy.getattr("sinh")?,
+            cosh_cls: sympy.getattr("cosh")?,
+            tanh_cls: sympy.getattr("tanh")?,
+            asin_cls: sympy.getattr("asin")?,
+            acos_cls: sympy.getattr("acos")?,
+            atan_cls: sympy.getattr("atan")?,
+            atan2_cls: sympy.getattr("atan2")?,
+            min_cls: sympy.getattr("Min")?,
+            max_cls: sympy.getattr("Max")?,
+            deriv_cls: sympy.getattr("Derivative")?,
             s_i: s.getattr("ImaginaryUnit")?,
             s_pi: s.getattr("Pi")?,
             s_e: s.getattr("Exp1")?,
@@ -356,6 +516,23 @@ impl<'py> SymPySingletons<'py> {
             s_zoo: s.getattr("ComplexInfinity")?,
             s_nan: s.getattr("NaN")?,
         })
+    }
+
+    fn unary_cls(&self, op: UnaryOp) -> &Bound<'py, PyAny> {
+        match op {
+            UnaryOp::Sin => &self.sin_cls,
+            UnaryOp::Cos => &self.cos_cls,
+            UnaryOp::Tan => &self.tan_cls,
+            UnaryOp::Exp => &self.exp_cls,
+            UnaryOp::Log => &self.log_cls,
+            UnaryOp::Abs => &self.abs_cls,
+            UnaryOp::Sinh => &self.sinh_cls,
+            UnaryOp::Cosh => &self.cosh_cls,
+            UnaryOp::Tanh => &self.tanh_cls,
+            UnaryOp::Asin => &self.asin_cls,
+            UnaryOp::Acos => &self.acos_cls,
+            UnaryOp::Atan => &self.atan_cls,
+        }
     }
 }
 
@@ -383,9 +560,36 @@ fn build_sympy_from_snapshot<'py>(
                 MathConst::Zoo => sp.s_zoo.clone().unbind(),
                 MathConst::NaN => sp.s_nan.clone().unbind(),
             },
-            SnapNode::Symbol { name, commutative } => {
+            SnapNode::Symbol { name, assumptions } => {
                 let kwargs = PyDict::new(py);
-                kwargs.set_item("commutative", *commutative)?;
+                kwargs.set_item("commutative", assumptions.is_commutative())?;
+                if let Some(v) = assumptions.real().as_option() {
+                    kwargs.set_item("real", v)?;
+                }
+                if let Some(v) = assumptions.positive().as_option() {
+                    kwargs.set_item("positive", v)?;
+                }
+                if let Some(v) = assumptions.nonnegative().as_option() {
+                    kwargs.set_item("nonnegative", v)?;
+                }
+                if let Some(v) = assumptions.negative().as_option() {
+                    kwargs.set_item("negative", v)?;
+                }
+                if let Some(v) = assumptions.zero().as_option() {
+                    kwargs.set_item("zero", v)?;
+                }
+                if let Some(v) = assumptions.integer().as_option() {
+                    kwargs.set_item("integer", v)?;
+                }
+                if let Some(v) = assumptions.rational().as_option() {
+                    kwargs.set_item("rational", v)?;
+                }
+                if let Some(v) = assumptions.even().as_option() {
+                    kwargs.set_item("even", v)?;
+                }
+                if let Some(v) = assumptions.odd().as_option() {
+                    kwargs.set_item("odd", v)?;
+                }
                 sp.symbol_cls.call((name.as_str(),), Some(&kwargs))?.unbind()
             }
             SnapNode::Pow(b, e) => {
@@ -415,13 +619,38 @@ fn build_sympy_from_snapshot<'py>(
                 kwargs.set_item("evaluate", evaluate)?;
                 sp.add_cls.call(tuple, Some(&kwargs))?.unbind()
             }
+            SnapNode::UnaryFn(op, arg) => {
+                let ao = built[*arg as usize].as_ref().unwrap().clone_ref(py);
+                let kwargs = PyDict::new(py);
+                kwargs.set_item("evaluate", evaluate)?;
+                sp.unary_cls(*op).call((ao,), Some(&kwargs))?.unbind()
+            }
+            SnapNode::NaryFn(op, args) => {
+                let py_args: Vec<Py<PyAny>> = args
+                    .iter()
+                    .map(|&i| built[i as usize].as_ref().unwrap().clone_ref(py))
+                    .collect();
+                let tuple = PyTuple::new(py, py_args)?;
+                let kwargs = PyDict::new(py);
+                kwargs.set_item("evaluate", evaluate)?;
+                match op {
+                    NaryOp::Atan2 => sp.atan2_cls.call(tuple, Some(&kwargs))?.unbind(),
+                    NaryOp::Min => sp.min_cls.call(tuple, Some(&kwargs))?.unbind(),
+                    NaryOp::Max => sp.max_cls.call(tuple, Some(&kwargs))?.unbind(),
+                    NaryOp::Derivative => sp.deriv_cls.call(tuple, Some(&kwargs))?.unbind(),
+                    NaryOp::User(_) => {
+                        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                            "user function export not implemented",
+                        ));
+                    }
+                }
+            }
         };
         built[idx] = Some(obj);
     }
     Ok(built[root as usize].take().unwrap())
 }
 
-/// Owned IR parsed from SymPy objects BEFORE acquiring `state` lock.
 enum PyAstNode {
     SmallInt(i64),
     BigInt(IBig),
@@ -433,6 +662,17 @@ enum PyAstNode {
     Add(Vec<u32>),
     Mul(Vec<u32>),
     Pow(u32, u32),
+    UnaryFn(UnaryOp, u32),
+    NaryFn(NaryOp, Vec<u32>),
+}
+
+fn read_opt_bool(obj: &Bound<'_, PyAny>, attr: &str) -> PyResult<Option<bool>> {
+    let val = obj.getattr(attr)?;
+    if val.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(val.extract::<bool>()?))
+    }
 }
 
 fn capture_sympy_ir<'py>(
@@ -491,8 +731,20 @@ fn capture_sympy_ir<'py>(
         PyAstNode::Float64(obj.call_method0("__float__")?.extract::<f64>()?)
     } else if obj.is_instance(&sp.symbol_cls)? {
         let name: String = obj.getattr("name")?.extract()?;
-        let comm: bool = obj.getattr("is_commutative")?.extract()?;
-        let assumptions = AssumptionBits::default_symbol().with_commutative(TriBool::from_bool(comm));
+        let assumptions = build_assumptions(
+            read_opt_bool(obj, "is_commutative")?,
+            read_opt_bool(obj, "is_real")?,
+            read_opt_bool(obj, "is_positive")?,
+            read_opt_bool(obj, "is_nonnegative")?,
+            read_opt_bool(obj, "is_negative")?,
+            read_opt_bool(obj, "is_zero")?,
+            read_opt_bool(obj, "is_integer")?,
+            read_opt_bool(obj, "is_rational")?,
+            read_opt_bool(obj, "is_even")?,
+            read_opt_bool(obj, "is_odd")?,
+            read_opt_bool(obj, "is_finite")?,
+            read_opt_bool(obj, "is_infinite")?,
+        );
         PyAstNode::Symbol { name, assumptions }
     } else if obj.is_instance(&sp.add_cls)? {
         let py_args = obj.getattr("args")?;
@@ -516,11 +768,72 @@ fn capture_sympy_ir<'py>(
         let b = capture_sympy_ir(&b_obj, sp, memo, out)?;
         let e = capture_sympy_ir(&e_obj, sp, memo, out)?;
         PyAstNode::Pow(b, e)
+    } else if obj.is_instance(&sp.atan2_cls)? {
+        let py_args = obj.getattr("args")?;
+        let mut args = Vec::with_capacity(2);
+        for item in py_args.try_iter()? {
+            args.push(capture_sympy_ir(&item?, sp, memo, out)?);
+        }
+        PyAstNode::NaryFn(NaryOp::Atan2, args)
+    } else if obj.is_instance(&sp.min_cls)? {
+        let py_args = obj.getattr("args")?;
+        let mut args = Vec::with_capacity(py_args.len()?);
+        for item in py_args.try_iter()? {
+            args.push(capture_sympy_ir(&item?, sp, memo, out)?);
+        }
+        PyAstNode::NaryFn(NaryOp::Min, args)
+    } else if obj.is_instance(&sp.max_cls)? {
+        let py_args = obj.getattr("args")?;
+        let mut args = Vec::with_capacity(py_args.len()?);
+        for item in py_args.try_iter()? {
+            args.push(capture_sympy_ir(&item?, sp, memo, out)?);
+        }
+        PyAstNode::NaryFn(NaryOp::Max, args)
+    } else if obj.is_instance(&sp.deriv_cls)? {
+        let expr_id = capture_sympy_ir(&obj.getattr("expr")?, sp, memo, out)?;
+        let mut args = vec![expr_id];
+        for vpair in obj.getattr("variable_count")?.try_iter()? {
+            let vp = vpair?;
+            let var_obj = vp.get_item(0)?;
+            let count: usize = vp.get_item(1)?.extract()?;
+            let v_id = capture_sympy_ir(&var_obj, sp, memo, out)?;
+            for _ in 0..count {
+                args.push(v_id);
+            }
+        }
+        PyAstNode::NaryFn(NaryOp::Derivative, args)
     } else {
-        return Err(PyTypeError::new_err(format!(
-            "unsupported SymPy expression type: {}",
-            obj.get_type().name()?
-        )));
+        let unary_ops = [
+            (UnaryOp::Sin, &sp.sin_cls),
+            (UnaryOp::Cos, &sp.cos_cls),
+            (UnaryOp::Tan, &sp.tan_cls),
+            (UnaryOp::Exp, &sp.exp_cls),
+            (UnaryOp::Log, &sp.log_cls),
+            (UnaryOp::Abs, &sp.abs_cls),
+            (UnaryOp::Sinh, &sp.sinh_cls),
+            (UnaryOp::Cosh, &sp.cosh_cls),
+            (UnaryOp::Tanh, &sp.tanh_cls),
+            (UnaryOp::Asin, &sp.asin_cls),
+            (UnaryOp::Acos, &sp.acos_cls),
+            (UnaryOp::Atan, &sp.atan_cls),
+        ];
+        let mut matched = None;
+        for (op, cls) in unary_ops {
+            if obj.is_instance(cls)? {
+                let arg_obj = obj.getattr("args")?.get_item(0)?;
+                let a = capture_sympy_ir(&arg_obj, sp, memo, out)?;
+                matched = Some(PyAstNode::UnaryFn(op, a));
+                break;
+            }
+        }
+        if let Some(n) = matched {
+            n
+        } else {
+            return Err(PyTypeError::new_err(format!(
+                "unsupported SymPy expression type: {}",
+                obj.get_type().name()?
+            )));
+        }
     };
 
     let idx = out.len() as u32;
@@ -549,6 +862,17 @@ fn lower_ir_into_arena(arena: &mut Arena, nodes: &[PyAstNode], root: u32) -> Res
                 arena.mul_many(&mapped)?
             }
             PyAstNode::Pow(b, e) => arena.pow(ids[*b as usize].unwrap(), ids[*e as usize].unwrap())?,
+            PyAstNode::UnaryFn(op, a) => arena.unary_fn(*op, ids[*a as usize].unwrap())?,
+            PyAstNode::NaryFn(op, args) => {
+                let mapped: Vec<ExprId> = args.iter().map(|&i| ids[i as usize].unwrap()).collect();
+                match op {
+                    NaryOp::Atan2 => arena.atan2(mapped[0], mapped[1])?,
+                    NaryOp::Min => arena.min_many(&mapped)?,
+                    NaryOp::Max => arena.max_many(&mapped)?,
+                    NaryOp::Derivative => arena.derivative(mapped[0], &mapped[1..])?,
+                    NaryOp::User(_) => return Err(ArenaError::InvalidArgument("unsupported user func".into())),
+                }
+            }
         };
         ids[idx] = Some(id);
     }
@@ -567,6 +891,19 @@ impl Context {
         let mut guard = self.inner.lock_state();
         let id = guard.arena.intern_const(c).map_err(map_arena_err)?;
         let slot = guard.alloc_root(id, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    fn apply_unary(&self, arg: &Bound<'_, PyAny>, op: UnaryOp) -> PyResult<Expr> {
+        let a_op = extract_py_operand(&self.inner, arg)?;
+        let mut guard = self.inner.lock_state();
+        let a = intern_operand(&mut guard, a_op).map_err(map_arena_err)?;
+        let res = guard.arena.unary_fn(op, a).map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -620,12 +957,52 @@ impl Context {
         })
     }
 
-    #[pyo3(signature = (name, commutative = None))]
-    fn symbol(&self, name: &str, commutative: Option<bool>) -> PyResult<Expr> {
-        let mut assumptions = AssumptionBits::default_symbol();
-        if let Some(comm) = commutative {
-            assumptions = assumptions.with_commutative(TriBool::from_bool(comm));
-        }
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        name,
+        commutative = None,
+        real = None,
+        positive = None,
+        nonnegative = None,
+        negative = None,
+        zero = None,
+        integer = None,
+        rational = None,
+        even = None,
+        odd = None,
+        finite = None,
+        infinite = None,
+    ))]
+    fn symbol(
+        &self,
+        name: &str,
+        commutative: Option<bool>,
+        real: Option<bool>,
+        positive: Option<bool>,
+        nonnegative: Option<bool>,
+        negative: Option<bool>,
+        zero: Option<bool>,
+        integer: Option<bool>,
+        rational: Option<bool>,
+        even: Option<bool>,
+        odd: Option<bool>,
+        finite: Option<bool>,
+        infinite: Option<bool>,
+    ) -> PyResult<Expr> {
+        let assumptions = build_assumptions(
+            commutative,
+            real,
+            positive,
+            nonnegative,
+            negative,
+            zero,
+            integer,
+            rational,
+            even,
+            odd,
+            finite,
+            infinite,
+        );
         let mut guard = self.inner.lock_state();
         let id = guard
             .arena
@@ -639,9 +1016,139 @@ impl Context {
         })
     }
 
+    fn sqrt(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        let a_op = extract_py_operand(&self.inner, arg)?;
+        let mut guard = self.inner.lock_state();
+        let a = intern_operand(&mut guard, a_op).map_err(map_arena_err)?;
+        let res = guard.arena.sqrt(a).map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    fn sin(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.apply_unary(arg, UnaryOp::Sin)
+    }
+    fn cos(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.apply_unary(arg, UnaryOp::Cos)
+    }
+    fn tan(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.apply_unary(arg, UnaryOp::Tan)
+    }
+    fn exp(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.apply_unary(arg, UnaryOp::Exp)
+    }
+    fn log(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.apply_unary(arg, UnaryOp::Log)
+    }
+    #[pyo3(name = "Abs")]
+    fn abs(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.apply_unary(arg, UnaryOp::Abs)
+    }
+    fn sinh(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.apply_unary(arg, UnaryOp::Sinh)
+    }
+    fn cosh(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.apply_unary(arg, UnaryOp::Cosh)
+    }
+    fn tanh(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.apply_unary(arg, UnaryOp::Tanh)
+    }
+    fn asin(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.apply_unary(arg, UnaryOp::Asin)
+    }
+    fn acos(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.apply_unary(arg, UnaryOp::Acos)
+    }
+    fn atan(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.apply_unary(arg, UnaryOp::Atan)
+    }
+
+    fn atan2(&self, y: &Bound<'_, PyAny>, x: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        let y_op = extract_py_operand(&self.inner, y)?;
+        let x_op = extract_py_operand(&self.inner, x)?;
+        let mut guard = self.inner.lock_state();
+        let yi = intern_operand(&mut guard, y_op).map_err(map_arena_err)?;
+        let xi = intern_operand(&mut guard, x_op).map_err(map_arena_err)?;
+        let res = guard.arena.atan2(yi, xi).map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    #[pyo3(name = "Min", signature = (*args))]
+    fn min(&self, args: &Bound<'_, PyTuple>) -> PyResult<Expr> {
+        let ops: Vec<PyOperand> = args
+            .iter()
+            .map(|a| extract_py_operand(&self.inner, &a))
+            .collect::<PyResult<_>>()?;
+        let mut guard = self.inner.lock_state();
+        let ids: Vec<ExprId> = ops
+            .into_iter()
+            .map(|o| intern_operand(&mut guard, o))
+            .collect::<Result<_, _>>()
+            .map_err(map_arena_err)?;
+        let res = guard.arena.min_many(&ids).map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    #[pyo3(name = "Max", signature = (*args))]
+    fn max(&self, args: &Bound<'_, PyTuple>) -> PyResult<Expr> {
+        let ops: Vec<PyOperand> = args
+            .iter()
+            .map(|a| extract_py_operand(&self.inner, &a))
+            .collect::<PyResult<_>>()?;
+        let mut guard = self.inner.lock_state();
+        let ids: Vec<ExprId> = ops
+            .into_iter()
+            .map(|o| intern_operand(&mut guard, o))
+            .collect::<Result<_, _>>()
+            .map_err(map_arena_err)?;
+        let res = guard.arena.max_many(&ids).map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    #[pyo3(name = "Derivative", signature = (expr, *vars))]
+    fn derivative(&self, expr: &Bound<'_, PyAny>, vars: &Bound<'_, PyTuple>) -> PyResult<Expr> {
+        let e_op = extract_py_operand(&self.inner, expr)?;
+        let v_ops: Vec<PyOperand> = vars
+            .iter()
+            .map(|v| extract_py_operand(&self.inner, &v))
+            .collect::<PyResult<_>>()?;
+        let mut guard = self.inner.lock_state();
+        let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
+        let vids: Vec<ExprId> = v_ops
+            .into_iter()
+            .map(|o| intern_operand(&mut guard, o))
+            .collect::<Result<_, _>>()
+            .map_err(map_arena_err)?;
+        let res = guard.arena.derivative(eid, &vids).map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
     #[pyo3(signature = (src, symbols = None))]
     fn parse(&self, src: &str, symbols: Option<&Bound<'_, PyDict>>) -> PyResult<Expr> {
-        // Extract Python dict entries BEFORE acquiring `state` lock.
         enum SymHint {
             ExprSlot(u32),
             Comm(bool),
@@ -702,7 +1209,6 @@ impl Context {
         })
     }
 
-    /// Convert a SymPy expression into this context WITHOUT holding `state` during Python traversal.
     fn from_sympy(&self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Expr> {
         let sp = SymPySingletons::load(py)?;
         let mut ir = Vec::new();
@@ -722,27 +1228,21 @@ impl Context {
     fn const_i(&self) -> PyResult<Expr> {
         self.intern_const_expr(MathConst::I)
     }
-
     fn const_pi(&self) -> PyResult<Expr> {
         self.intern_const_expr(MathConst::Pi)
     }
-
     fn const_e(&self) -> PyResult<Expr> {
         self.intern_const_expr(MathConst::E)
     }
-
     fn const_inf(&self) -> PyResult<Expr> {
         self.intern_const_expr(MathConst::Inf)
     }
-
     fn const_neg_inf(&self) -> PyResult<Expr> {
         self.intern_const_expr(MathConst::NegInf)
     }
-
     fn const_zoo(&self) -> PyResult<Expr> {
         self.intern_const_expr(MathConst::Zoo)
     }
-
     fn const_nan(&self) -> PyResult<Expr> {
         self.intern_const_expr(MathConst::NaN)
     }
@@ -750,23 +1250,18 @@ impl Context {
     fn node_count(&self) -> usize {
         self.inner.lock_state().arena.len()
     }
-
     fn pool_lens(&self) -> (usize, usize, usize) {
         self.inner.lock_state().arena.pool_lens()
     }
-
     fn scratch_lens(&self) -> (usize, usize, usize) {
         self.inner.lock_state().arena.scratch_lens()
     }
-
     fn live_roots(&self) -> usize {
         self.inner.lock_and_drain().live_roots
     }
-
     fn max_nodes(&self) -> Option<usize> {
         self.inner.lock_state().arena.max_nodes()
     }
-
     fn max_pool_entries(&self) -> Option<usize> {
         self.inner.lock_state().arena.max_pool_entries()
     }
@@ -781,7 +1276,6 @@ pub struct Expr {
 
 impl Drop for Expr {
     fn drop(&mut self) {
-        // NEVER locks `state` — eliminates Python GC re-entrant self-deadlock.
         self.ctx.enqueue_free(self.slot);
     }
 }
@@ -825,6 +1319,63 @@ impl Expr {
             .arena
             .verify_invariants(id)
             .map_err(PyAssertionError::new_err)
+    }
+
+    fn xreplace(&self, mapping: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        let pairs = extract_pairs(&self.ctx, mapping)?;
+        let mut guard = self.ctx.lock_state();
+        let root = guard.get_root(self.slot);
+        let mut map = FxHashMap::default();
+        for (k, v) in pairs {
+            let ki = intern_operand(&mut guard, k).map_err(map_arena_err)?;
+            let vi = intern_operand(&mut guard, v).map_err(map_arena_err)?;
+            map.insert(ki, vi);
+        }
+        let res = guard.arena.xreplace(root, &map).map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.ctx),
+            slot,
+        })
+    }
+
+    #[pyo3(signature = (mapping, simultaneous = false))]
+    fn subs(&self, mapping: &Bound<'_, PyAny>, simultaneous: bool) -> PyResult<Expr> {
+        let pairs = extract_pairs(&self.ctx, mapping)?;
+        let mut guard = self.ctx.lock_state();
+        let root = guard.get_root(self.slot);
+        let mut id_pairs = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            let ki = intern_operand(&mut guard, k).map_err(map_arena_err)?;
+            let vi = intern_operand(&mut guard, v).map_err(map_arena_err)?;
+            id_pairs.push((ki, vi));
+        }
+        let res = guard
+            .arena
+            .subs(root, &id_pairs, simultaneous)
+            .map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.ctx),
+            slot,
+        })
+    }
+
+    #[pyo3(signature = (var, n = 1))]
+    fn diff(&self, var: &Bound<'_, PyAny>, n: usize) -> PyResult<Expr> {
+        let v_op = extract_py_operand(&self.ctx, var)?;
+        let mut guard = self.ctx.lock_state();
+        let root = guard.get_root(self.slot);
+        let vid = intern_operand(&mut guard, v_op).map_err(map_arena_err)?;
+        let res = guard.arena.diff_n(root, vid, n).map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.ctx),
+            slot,
+        })
     }
 
     fn __str__(&self) -> String {
@@ -886,35 +1437,27 @@ impl Expr {
     fn __add__(&self, other: &Bound<'_, PyAny>) -> PyResult<Expr> {
         self.binary_op(other, false, Arena::add)
     }
-
     fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<Expr> {
         self.binary_op(other, true, Arena::add)
     }
-
     fn __sub__(&self, other: &Bound<'_, PyAny>) -> PyResult<Expr> {
         self.binary_op(other, false, Arena::sub)
     }
-
     fn __rsub__(&self, other: &Bound<'_, PyAny>) -> PyResult<Expr> {
         self.binary_op(other, true, Arena::sub)
     }
-
     fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<Expr> {
         self.binary_op(other, false, Arena::mul)
     }
-
     fn __rmul__(&self, other: &Bound<'_, PyAny>) -> PyResult<Expr> {
         self.binary_op(other, true, Arena::mul)
     }
-
     fn __truediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Expr> {
         self.binary_op(other, false, Arena::div)
     }
-
     fn __rtruediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Expr> {
         self.binary_op(other, true, Arena::div)
     }
-
     fn __pow__(&self, other: &Bound<'_, PyAny>, modulo: Option<&Bound<'_, PyAny>>) -> PyResult<Expr> {
         if modulo.is_some() {
             return Err(PyTypeError::new_err(
@@ -923,7 +1466,6 @@ impl Expr {
         }
         self.binary_op(other, false, Arena::pow)
     }
-
     fn __rpow__(&self, other: &Bound<'_, PyAny>, modulo: Option<&Bound<'_, PyAny>>) -> PyResult<Expr> {
         if modulo.is_some() {
             return Err(PyTypeError::new_err(
@@ -933,16 +1475,12 @@ impl Expr {
         self.binary_op(other, true, Arena::pow)
     }
 
-    /// Snapshot the DAG under `state`, release the lock, then construct SymPy objects.
     #[pyo3(signature = (evaluate = true))]
     fn to_sympy(&self, py: Python<'_>, evaluate: bool) -> PyResult<Py<PyAny>> {
         let (nodes, root) = {
             let guard = self.ctx.lock_state();
             let id = guard.get_root(self.slot);
-            let mut memo = FxHashMap::default();
-            let mut out = Vec::new();
-            let root = snapshot_dag(&guard.arena, id, &mut memo, &mut out)?;
-            (out, root)
+            snapshot_dag_iter(&guard.arena, id)
         };
         let sp = SymPySingletons::load(py)?;
         build_sympy_from_snapshot(py, &nodes, root, &sp, evaluate)
@@ -958,26 +1496,128 @@ fn default_context() -> Context {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(name = "Symbol", signature = (name, commutative = None))]
-fn py_symbol(name: &str, commutative: Option<bool>) -> PyResult<Expr> {
-    default_context().symbol(name, commutative)
+#[pyo3(name = "Symbol", signature = (
+    name,
+    commutative = None,
+    real = None,
+    positive = None,
+    nonnegative = None,
+    negative = None,
+    zero = None,
+    integer = None,
+    rational = None,
+    even = None,
+    odd = None,
+    finite = None,
+    infinite = None,
+))]
+fn py_symbol(
+    name: &str,
+    commutative: Option<bool>,
+    real: Option<bool>,
+    positive: Option<bool>,
+    nonnegative: Option<bool>,
+    negative: Option<bool>,
+    zero: Option<bool>,
+    integer: Option<bool>,
+    rational: Option<bool>,
+    even: Option<bool>,
+    odd: Option<bool>,
+    finite: Option<bool>,
+    infinite: Option<bool>,
+) -> PyResult<Expr> {
+    default_context().symbol(
+        name,
+        commutative,
+        real,
+        positive,
+        nonnegative,
+        negative,
+        zero,
+        integer,
+        rational,
+        even,
+        odd,
+        finite,
+        infinite,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (names, commutative = None))]
-fn symbols(py: Python<'_>, names: &str, commutative: Option<bool>) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (
+    names,
+    commutative = None,
+    real = None,
+    positive = None,
+    nonnegative = None,
+    negative = None,
+    zero = None,
+    integer = None,
+    rational = None,
+    even = None,
+    odd = None,
+    finite = None,
+    infinite = None,
+))]
+fn symbols(
+    py: Python<'_>,
+    names: &str,
+    commutative: Option<bool>,
+    real: Option<bool>,
+    positive: Option<bool>,
+    nonnegative: Option<bool>,
+    negative: Option<bool>,
+    zero: Option<bool>,
+    integer: Option<bool>,
+    rational: Option<bool>,
+    even: Option<bool>,
+    odd: Option<bool>,
+    finite: Option<bool>,
+    infinite: Option<bool>,
+) -> PyResult<Py<PyAny>> {
     let ctx = default_context();
     let parts: Vec<&str> = names
         .split(|c: char| c.is_ascii_whitespace() || c == ',')
         .filter(|s| !s.is_empty())
         .collect();
     if parts.len() == 1 {
-        return Ok(Py::new(py, ctx.symbol(parts[0], commutative)?)?.into_any());
+        let e = ctx.symbol(
+            parts[0],
+            commutative,
+            real,
+            positive,
+            nonnegative,
+            negative,
+            zero,
+            integer,
+            rational,
+            even,
+            odd,
+            finite,
+            infinite,
+        )?;
+        return Ok(Py::new(py, e)?.into_any());
     }
     let mut out = Vec::with_capacity(parts.len());
     for name in parts {
-        out.push(ctx.symbol(name, commutative)?);
+        out.push(ctx.symbol(
+            name,
+            commutative,
+            real,
+            positive,
+            nonnegative,
+            negative,
+            zero,
+            integer,
+            rational,
+            even,
+            odd,
+            finite,
+            infinite,
+        )?);
     }
     Ok(PyTuple::new(py, out)?.into_any().unbind())
 }
@@ -987,40 +1627,112 @@ fn symbols(py: Python<'_>, names: &str, commutative: Option<bool>) -> PyResult<P
 fn py_integer(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
     default_context().int(value)
 }
-
 #[pyfunction]
 #[pyo3(name = "Rational")]
 fn py_rational(num: i64, den: i64) -> PyResult<Expr> {
     default_context().rat(num, den)
 }
-
 #[pyfunction]
 #[pyo3(name = "Float")]
 fn py_float(value: f64) -> PyResult<Expr> {
     default_context().float64(value)
 }
-
 #[pyfunction]
 #[pyo3(signature = (src, symbols = None))]
 fn parse(src: &str, symbols: Option<&Bound<'_, PyDict>>) -> PyResult<Expr> {
     default_context().parse(src, symbols)
 }
-
 #[pyfunction]
 fn from_sympy(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Expr> {
     default_context().from_sympy(py, obj)
 }
 
 #[pyfunction]
+fn sqrt(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().sqrt(arg)
+}
+#[pyfunction]
+fn sin(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().sin(arg)
+}
+#[pyfunction]
+fn cos(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().cos(arg)
+}
+#[pyfunction]
+fn tan(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().tan(arg)
+}
+#[pyfunction]
+fn exp(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().exp(arg)
+}
+#[pyfunction]
+fn log(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().log(arg)
+}
+#[pyfunction]
+#[pyo3(name = "Abs")]
+fn py_abs(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().abs(arg)
+}
+#[pyfunction]
+fn sinh(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().sinh(arg)
+}
+#[pyfunction]
+fn cosh(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().cosh(arg)
+}
+#[pyfunction]
+fn tanh(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().tanh(arg)
+}
+#[pyfunction]
+fn asin(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().asin(arg)
+}
+#[pyfunction]
+fn acos(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().acos(arg)
+}
+#[pyfunction]
+fn atan(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().atan(arg)
+}
+#[pyfunction]
+fn atan2(y: &Bound<'_, PyAny>, x: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    default_context().atan2(y, x)
+}
+#[pyfunction]
+#[pyo3(name = "Min", signature = (*args))]
+fn py_min(args: &Bound<'_, PyTuple>) -> PyResult<Expr> {
+    default_context().min(args)
+}
+#[pyfunction]
+#[pyo3(name = "Max", signature = (*args))]
+fn py_max(args: &Bound<'_, PyTuple>) -> PyResult<Expr> {
+    default_context().max(args)
+}
+#[pyfunction]
+#[pyo3(name = "Derivative", signature = (expr, *vars))]
+fn py_derivative(expr: &Bound<'_, PyAny>, vars: &Bound<'_, PyTuple>) -> PyResult<Expr> {
+    default_context().derivative(expr, vars)
+}
+#[pyfunction]
+#[pyo3(signature = (expr, var, n = 1))]
+fn diff(expr: &Expr, var: &Bound<'_, PyAny>, n: usize) -> PyResult<Expr> {
+    expr.diff(var, n)
+}
+
+#[pyfunction]
 fn expr_node_size() -> usize {
     std::mem::size_of::<ExprNode>()
 }
-
 #[pyfunction]
 fn expr_meta_size() -> usize {
     std::mem::size_of::<ExprMeta>()
 }
-
 #[pyfunction]
 fn build_target() -> &'static str {
     if cfg!(target_env = "msvc") {
@@ -1046,6 +1758,24 @@ fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_float, m)?)?;
     m.add_function(wrap_pyfunction!(parse, m)?)?;
     m.add_function(wrap_pyfunction!(from_sympy, m)?)?;
+    m.add_function(wrap_pyfunction!(sqrt, m)?)?;
+    m.add_function(wrap_pyfunction!(sin, m)?)?;
+    m.add_function(wrap_pyfunction!(cos, m)?)?;
+    m.add_function(wrap_pyfunction!(tan, m)?)?;
+    m.add_function(wrap_pyfunction!(exp, m)?)?;
+    m.add_function(wrap_pyfunction!(log, m)?)?;
+    m.add_function(wrap_pyfunction!(py_abs, m)?)?;
+    m.add_function(wrap_pyfunction!(sinh, m)?)?;
+    m.add_function(wrap_pyfunction!(cosh, m)?)?;
+    m.add_function(wrap_pyfunction!(tanh, m)?)?;
+    m.add_function(wrap_pyfunction!(asin, m)?)?;
+    m.add_function(wrap_pyfunction!(acos, m)?)?;
+    m.add_function(wrap_pyfunction!(atan, m)?)?;
+    m.add_function(wrap_pyfunction!(atan2, m)?)?;
+    m.add_function(wrap_pyfunction!(py_min, m)?)?;
+    m.add_function(wrap_pyfunction!(py_max, m)?)?;
+    m.add_function(wrap_pyfunction!(py_derivative, m)?)?;
+    m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(expr_node_size, m)?)?;
     m.add_function(wrap_pyfunction!(expr_meta_size, m)?)?;
     m.add_function(wrap_pyfunction!(build_target, m)?)?;

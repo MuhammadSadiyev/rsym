@@ -298,8 +298,42 @@ impl Arena {
                     stack.push(exp);
                 }
                 ExprNode::UnaryFn { arg, .. } => stack.push(arg),
-                ExprNode::NaryFn { args, .. } => {
-                    for &a in self.expr_args(args) {
+                ExprNode::NaryFn { op, args } => {
+                    let slice = self.expr_args(args);
+                    match op {
+                        crate::node::NaryOp::Atan2 => {
+                            if slice.len() != 2 {
+                                return Err("Atan2 must have exactly 2 args".into());
+                            }
+                        }
+                        crate::node::NaryOp::Min | crate::node::NaryOp::Max => {
+                            if slice.len() < 2 {
+                                return Err("Min/Max must have at least 2 args".into());
+                            }
+                            for i in 1..slice.len() {
+                                if slice[i - 1] >= slice[i] {
+                                    return Err("Min/Max args must be strictly ascending by ExprId".into());
+                                }
+                            }
+                            for &a in slice {
+                                if matches!(self.node(a), ExprNode::NaryFn { op: o, .. } if *o == op) {
+                                    return Err("Min/Max must not be nested".into());
+                                }
+                            }
+                        }
+                        crate::node::NaryOp::Derivative => {
+                            if slice.len() < 2 {
+                                return Err("Derivative must have at least 2 args".into());
+                            }
+                            for &v in &slice[1..] {
+                                if !matches!(self.node(v), ExprNode::Symbol(_)) {
+                                    return Err("Derivative variables must be symbols".into());
+                                }
+                            }
+                        }
+                        crate::node::NaryOp::User(_) => {}
+                    }
+                    for &a in slice {
                         stack.push(a);
                     }
                 }
@@ -1107,10 +1141,29 @@ impl Arena {
             base: inner_b,
             exp: inner_e,
         } = *self.node(base)
-            && num::is_exact_int(self, exp)
         {
-            let new_e = self.mul(inner_e, exp)?;
-            return self.pow(inner_b, new_e);
+            if num::is_exact_int(self, exp) {
+                let new_e = self.mul(inner_e, exp)?;
+                return self.pow(inner_b, new_e);
+            }
+            // Assumption-gated sqrt(b**2) simplification matching SymPy 1.14:
+            // - nonnegative b -> b
+            // - negative b    -> -b
+            // - real b        -> Abs(b)
+            // - unknown b     -> keep sqrt(b**2)
+            if matches!(self.node(inner_e), ExprNode::Int(2))
+                && num::as_small_rat(self, exp) == Some((1, 2))
+            {
+                if self.is_nonnegative(inner_b) == crate::assumptions::TriBool::True {
+                    return Ok(inner_b);
+                }
+                if self.is_negative(inner_b) == crate::assumptions::TriBool::True {
+                    return self.neg(inner_b);
+                }
+                if self.is_real(inner_b) == crate::assumptions::TriBool::True {
+                    return self.abs(inner_b);
+                }
+            }
         }
 
         // Mul ** exp rules.

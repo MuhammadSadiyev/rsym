@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap;
 use crate::arena::Arena;
 use crate::assumptions::AssumptionBits;
 use crate::error::ArenaError;
-use crate::node::{ExprId, MathConst};
+use crate::node::{ExprId, MathConst, UnaryOp};
 
 const MAX_DEPTH: usize = 512;
 
@@ -108,7 +108,10 @@ impl<'a> Lexer<'a> {
                 Ok((start, Token::Ident(&self.src[start..self.pos])))
             }
             _ => Err(ArenaError::ParseError {
-                message: format!("unexpected character '{}'", self.src[start..].chars().next().unwrap()),
+                message: format!(
+                    "unexpected character '{}'",
+                    self.src[start..].chars().next().unwrap()
+                ),
                 position: start,
             }),
         }
@@ -150,7 +153,14 @@ impl<'a> Lexer<'a> {
                 position: start,
             });
         }
-        Ok((start, if is_float { Token::Float(slice) } else { Token::Int(slice) }))
+        Ok((
+            start,
+            if is_float {
+                Token::Float(slice)
+            } else {
+                Token::Int(slice)
+            },
+        ))
     }
 }
 
@@ -217,20 +227,70 @@ impl<'a, 'b> Parser<'a, 'b> {
             if l_bp < min_bp {
                 break;
             }
-            let (_, op) = self.bump()?;
-            let rhs = self.parse_expr(r_bp)?;
-            lhs = match op {
-                Token::Plus => self.arena.add(lhs, rhs)?,
-                Token::Minus => self.arena.sub(lhs, rhs)?,
-                Token::Star => self.arena.mul(lhs, rhs)?,
-                Token::Slash => self.arena.div(lhs, rhs)?,
-                Token::Power => self.arena.pow(lhs, rhs)?,
-                _ => unreachable!(),
-            };
+            if l_bp == 10 {
+                // Batch consecutive `+` / `-` chains into a single `add_many` call (`O(N log N)`).
+                let mut terms = vec![lhs];
+                while matches!(self.cur.1, Token::Plus | Token::Minus) {
+                    let (_, op) = self.bump()?;
+                    let rhs = self.parse_expr(r_bp)?;
+                    if op == Token::Minus {
+                        terms.push(self.arena.neg(rhs)?);
+                    } else {
+                        terms.push(rhs);
+                    }
+                }
+                lhs = self.arena.add_many(&terms)?;
+            } else if l_bp == 20 {
+                // Batch consecutive `*` factors into a single `mul_many` call; flush on `/`
+                // so non-finite semantics (`oo / 0 == oo`, `oo / oo == nan`) remain exact.
+                let mut factors = vec![lhs];
+                while matches!(self.cur.1, Token::Star | Token::Slash) {
+                    let (_, op) = self.bump()?;
+                    let rhs = self.parse_expr(r_bp)?;
+                    if op == Token::Star {
+                        factors.push(rhs);
+                    } else {
+                        let cur_lhs = if factors.len() == 1 {
+                            factors.pop().unwrap()
+                        } else {
+                            let m = self.arena.mul_many(&factors)?;
+                            factors.clear();
+                            m
+                        };
+                        factors.push(self.arena.div(cur_lhs, rhs)?);
+                    }
+                }
+                lhs = if factors.len() == 1 {
+                    factors.pop().unwrap()
+                } else {
+                    self.arena.mul_many(&factors)?
+                };
+            } else {
+                let (_, _op) = self.bump()?;
+                let rhs = self.parse_expr(r_bp)?;
+                lhs = self.arena.pow(lhs, rhs)?;
+            }
         }
 
         self.depth -= 1;
         Ok(lhs)
+    }
+
+    fn parse_arg_list(&mut self) -> Result<Vec<ExprId>, ArenaError> {
+        let mut args = Vec::new();
+        if self.cur.1 == Token::RParen {
+            self.bump()?;
+            return Ok(args);
+        }
+        loop {
+            args.push(self.parse_expr(0)?);
+            if self.cur.1 == Token::Comma {
+                self.bump()?;
+                continue;
+            }
+            self.expect(Token::RParen)?;
+            return Ok(args);
+        }
     }
 
     fn parse_prefix(&mut self) -> Result<ExprId, ArenaError> {
@@ -271,8 +331,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                         "sqrt" => {
                             let arg = self.parse_expr(0)?;
                             self.expect(Token::RParen)?;
-                            let half = self.arena.intern_rat(1, 2)?;
-                            self.arena.pow(arg, half)
+                            self.arena.sqrt(arg)
                         }
                         "Rational" => {
                             let n = self.parse_signed_i64()?;
@@ -285,6 +344,46 @@ impl<'a, 'b> Parser<'a, 'b> {
                             let arg = self.parse_expr(0)?;
                             self.expect(Token::RParen)?;
                             Ok(arg)
+                        }
+                        "sin" => self.parse_unary(UnaryOp::Sin),
+                        "cos" => self.parse_unary(UnaryOp::Cos),
+                        "tan" => self.parse_unary(UnaryOp::Tan),
+                        "exp" => self.parse_unary(UnaryOp::Exp),
+                        "log" => self.parse_unary(UnaryOp::Log),
+                        "Abs" | "abs" => self.parse_unary(UnaryOp::Abs),
+                        "sinh" => self.parse_unary(UnaryOp::Sinh),
+                        "cosh" => self.parse_unary(UnaryOp::Cosh),
+                        "tanh" => self.parse_unary(UnaryOp::Tanh),
+                        "asin" => self.parse_unary(UnaryOp::Asin),
+                        "acos" => self.parse_unary(UnaryOp::Acos),
+                        "atan" => self.parse_unary(UnaryOp::Atan),
+                        "atan2" => {
+                            let args = self.parse_arg_list()?;
+                            if args.len() != 2 {
+                                return Err(ArenaError::ParseError {
+                                    message: "atan2 expects exactly 2 arguments".into(),
+                                    position: pos,
+                                });
+                            }
+                            self.arena.atan2(args[0], args[1])
+                        }
+                        "Min" => {
+                            let args = self.parse_arg_list()?;
+                            self.arena.min_many(&args)
+                        }
+                        "Max" => {
+                            let args = self.parse_arg_list()?;
+                            self.arena.max_many(&args)
+                        }
+                        "Derivative" => {
+                            let args = self.parse_arg_list()?;
+                            if args.len() < 2 {
+                                return Err(ArenaError::ParseError {
+                                    message: "Derivative expects at least 2 arguments".into(),
+                                    position: pos,
+                                });
+                            }
+                            self.arena.derivative(args[0], &args[1..])
                         }
                         _ => Err(ArenaError::ParseError {
                             message: format!("unknown function '{name}'"),
@@ -314,6 +413,12 @@ impl<'a, 'b> Parser<'a, 'b> {
                 position: pos,
             }),
         }
+    }
+
+    fn parse_unary(&mut self, op: UnaryOp) -> Result<ExprId, ArenaError> {
+        let arg = self.parse_expr(0)?;
+        self.expect(Token::RParen)?;
+        self.arena.unary_fn(op, arg)
     }
 
     fn parse_signed_i64(&mut self) -> Result<i64, ArenaError> {
@@ -371,7 +476,9 @@ mod tests {
     fn precedence_and_round_trip() {
         let mut arena = Arena::new();
         let e1 = parse_expr(&mut arena, "-x**2").unwrap();
-        let x = arena.intern_symbol("x", AssumptionBits::default_symbol()).unwrap();
+        let x = arena
+            .intern_symbol("x", AssumptionBits::default_symbol())
+            .unwrap();
         let two = arena.intern_int(2).unwrap();
         let x2 = arena.pow(x, two).unwrap();
         assert_eq!(e1, arena.neg(x2).unwrap());
@@ -382,8 +489,18 @@ mod tests {
         let e3 = parse_expr(&mut arena, "2**-3").unwrap();
         assert_eq!(e3, arena.intern_rat(1, 8).unwrap());
 
-        let e4 = parse_expr(&mut arena, "sqrt(-4*x)").unwrap();
+        let e4 = parse_expr(&mut arena, "sqrt(-4*x) + sin(x) + atan2(x, 2)").unwrap();
         let printed = arena.display_expr(e4);
         assert_eq!(parse_expr(&mut arena, &printed).unwrap(), e4);
+
+        // Verify O(N) flat pool usage on a 200-term sum (not O(N^2)).
+        let mut a2 = Arena::new();
+        let big_sum = (0..200)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let parsed = parse_expr(&mut a2, &big_sum).unwrap();
+        a2.verify_invariants(parsed).unwrap();
+        assert_eq!(a2.pool_lens().0, 200);
     }
 }

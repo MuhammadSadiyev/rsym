@@ -8,13 +8,29 @@ use std::cmp::Ordering;
 use dashu_int::ops::UnsignedAbs;
 
 use crate::arena::Arena;
-use crate::node::{AddTerm, ExprId, ExprNode, MathConst, PowTerm};
+use crate::node::{AddTerm, ExprId, ExprNode, MathConst, NaryOp, PowTerm, UnaryOp};
 use crate::num;
 
 const PREC_ADD: u8 = 1;
 const PREC_MUL: u8 = 2;
 const PREC_POW: u8 = 3;
-const PREC_ATOM: u8 = 4;
+
+pub fn unary_op_name(op: UnaryOp) -> &'static str {
+    match op {
+        UnaryOp::Sin => "sin",
+        UnaryOp::Cos => "cos",
+        UnaryOp::Tan => "tan",
+        UnaryOp::Exp => "exp",
+        UnaryOp::Log => "log",
+        UnaryOp::Abs => "Abs",
+        UnaryOp::Sinh => "sinh",
+        UnaryOp::Cosh => "cosh",
+        UnaryOp::Tanh => "tanh",
+        UnaryOp::Asin => "asin",
+        UnaryOp::Acos => "acos",
+        UnaryOp::Atan => "atan",
+    }
+}
 
 pub fn format_expr(arena: &Arena, id: ExprId) -> String {
     let mut out = String::new();
@@ -231,9 +247,29 @@ fn write_expr(arena: &Arena, id: ExprId, parent_prec: u8, out: &mut String) {
                 out.push(')');
             }
         }
-        ExprNode::UnaryFn { .. } | ExprNode::NaryFn { .. } => {
-            let _ = PREC_ATOM;
-            out.push_str("<fn>");
+        ExprNode::UnaryFn { op, arg } => {
+            out.push_str(unary_op_name(op));
+            out.push('(');
+            write_expr(arena, arg, 0, out);
+            out.push(')');
+        }
+        ExprNode::NaryFn { op, args } => {
+            let name = match op {
+                NaryOp::Atan2 => "atan2",
+                NaryOp::Min => "Min",
+                NaryOp::Max => "Max",
+                NaryOp::Derivative => "Derivative",
+                NaryOp::User(_) => "Func",
+            };
+            out.push_str(name);
+            out.push('(');
+            for (i, &a) in arena.expr_args(args).iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_expr(arena, a, 0, out);
+            }
+            out.push(')');
         }
     }
 }
