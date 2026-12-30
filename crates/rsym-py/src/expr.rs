@@ -2,7 +2,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyAssertionError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyTuple};
@@ -772,14 +771,74 @@ impl CompiledExpr {
             )));
         }
 
-        // Keep Python buffer pins and fallback owned Vecs alive across `py.detach`.
-        enum InputHold {
-            Pinned {
-                _buf: PyBuffer<f64>,
-                ptr: usize,
-                len: usize,
-            },
-            Owned(Vec<f64>),
+        // Keep Python array owners alive across `py.detach` (uses `__array_interface__`
+        // so the binding stays compatible with Python `abi3-py39`, since `Py_buffer`
+        // only joined the CPython Limited API in 3.11).
+        struct InputHold {
+            _owner: Py<PyAny>,
+            ptr: usize,
+            len: usize,
+        }
+
+        fn try_array_interface_f64(
+            obj: &Bound<'_, PyAny>,
+        ) -> PyResult<Option<(usize, usize, bool)>> {
+            let Ok(iface_any) = obj.getattr("__array_interface__") else {
+                return Ok(None);
+            };
+            let Ok(iface) = iface_any.cast::<PyDict>() else {
+                return Ok(None);
+            };
+            let Some(shape_obj) = iface.get_item("shape")? else {
+                return Ok(None);
+            };
+            let shape: Vec<usize> = shape_obj.extract()?;
+            if shape.len() != 1 {
+                return Err(PyValueError::new_err(
+                    "eval_batch input arrays must be 1-dimensional",
+                ));
+            }
+            let len = shape[0];
+
+            let Some(typestr_obj) = iface.get_item("typestr")? else {
+                return Ok(None);
+            };
+            let typestr: String = typestr_obj.extract()?;
+            let is_native_f64 = if cfg!(target_endian = "little") {
+                matches!(typestr.as_str(), "<f8" | "=f8")
+            } else {
+                matches!(typestr.as_str(), ">f8" | "=f8")
+            };
+            if !is_native_f64 {
+                return Ok(None);
+            }
+
+            if let Some(strides_obj) = iface.get_item("strides")?
+                && !strides_obj.is_none()
+            {
+                let strides: Vec<isize> = strides_obj.extract()?;
+                if len > 1 && strides != [std::mem::size_of::<f64>() as isize] {
+                    return Ok(None);
+                }
+            }
+
+            let Some(data_obj) = iface.get_item("data")? else {
+                return Ok(None);
+            };
+            let Ok((ptr, readonly)) = data_obj.extract::<(usize, bool)>() else {
+                return Ok(None);
+            };
+            if len == 0 {
+                return Ok(Some((
+                    std::ptr::NonNull::<f64>::dangling().as_ptr() as usize,
+                    0,
+                    readonly,
+                )));
+            }
+            if ptr == 0 || !ptr.is_multiple_of(std::mem::align_of::<f64>()) {
+                return Ok(None);
+            }
+            Ok(Some((ptr, len, readonly)))
         }
 
         let mut holds: Vec<InputHold> = Vec::with_capacity(items.len());
@@ -787,25 +846,11 @@ impl CompiledExpr {
         let mut expected_len: Option<usize> = None;
 
         for item in items {
-            let hold = if let Ok(buf) = PyBuffer::<f64>::get(&item) {
-                if buf.dimensions() != 1 {
-                    return Err(PyValueError::new_err(
-                        "eval_batch input arrays must be 1-dimensional",
-                    ));
-                }
-                let len = buf.item_count();
-                if buf.is_c_contiguous()
-                    && let Some(ptr) = buf.as_slice_ptr()
-                {
-                    InputHold::Pinned {
-                        _buf: buf,
-                        ptr: ptr.as_ptr() as *const f64 as usize,
-                        len,
-                    }
-                } else {
-                    let mut vec = vec![0.0f64; len];
-                    buf.copy_to_slice(py, &mut vec)?;
-                    InputHold::Owned(vec)
+            let hold = if let Some((ptr, len, _)) = try_array_interface_f64(&item)? {
+                InputHold {
+                    _owner: item.unbind(),
+                    ptr,
+                    len,
                 }
             } else {
                 let np = match np_mod.as_ref() {
@@ -820,30 +865,19 @@ impl CompiledExpr {
                 let kwargs = PyDict::new(py);
                 kwargs.set_item("dtype", dtype_f64)?;
                 let cont = np.call_method("ascontiguousarray", (&item,), Some(&kwargs))?;
-                let buf = PyBuffer::<f64>::get(&cont)?;
-                if buf.dimensions() != 1 {
-                    return Err(PyValueError::new_err(
-                        "eval_batch input arrays must be 1-dimensional",
-                    ));
-                }
-                let len = buf.item_count();
-                if let Some(ptr) = buf.as_slice_ptr() {
-                    InputHold::Pinned {
-                        _buf: buf,
-                        ptr: ptr.as_ptr() as *const f64 as usize,
-                        len,
-                    }
-                } else {
-                    let mut vec = vec![0.0f64; len];
-                    buf.copy_to_slice(py, &mut vec)?;
-                    InputHold::Owned(vec)
+                let (ptr, len, _) = try_array_interface_f64(&cont)?.ok_or_else(|| {
+                    PyValueError::new_err(
+                        "failed to convert eval_batch input to contiguous 1D float64 array",
+                    )
+                })?;
+                InputHold {
+                    _owner: cont.unbind(),
+                    ptr,
+                    len,
                 }
             };
 
-            let cur_len = match &hold {
-                InputHold::Pinned { len, .. } => *len,
-                InputHold::Owned(v) => v.len(),
-            };
+            let cur_len = hold.len;
             if let Some(el) = expected_len {
                 if cur_len != el {
                     return Err(PyValueError::new_err(format!(
@@ -869,25 +903,21 @@ impl CompiledExpr {
             return Ok(out_arr.unbind());
         }
 
-        let out_buf = PyBuffer::<f64>::get(&out_arr)?;
-        let out_ptr = out_buf
-            .as_slice_ptr()
-            .ok_or_else(|| PyValueError::new_err("output NumPy buffer is not contiguous"))?
-            .as_ptr() as *mut f64 as usize;
+        let (out_ptr, out_len, readonly) = try_array_interface_f64(&out_arr)?
+            .ok_or_else(|| PyValueError::new_err("output NumPy buffer is not contiguous f64"))?;
+        if readonly || out_len != n {
+            return Err(PyValueError::new_err(
+                "output NumPy buffer is read-only or has unexpected length",
+            ));
+        }
 
-        let input_ptrs: Vec<(usize, usize)> = holds
-            .iter()
-            .map(|h| match h {
-                InputHold::Pinned { ptr, len, .. } => (*ptr, *len),
-                InputHold::Owned(v) => (v.as_ptr() as usize, v.len()),
-            })
-            .collect();
+        let input_ptrs: Vec<(usize, usize)> = holds.iter().map(|h| (h.ptr, h.len)).collect();
 
         let vm = &self.inner;
         let eval_res = py.detach(move || {
-            // Safety: all `PyBuffer`s and owned `Vec<f64>`s remain pinned/alive on the caller's
-            // stack frame for the entire duration of `py.detach`; `out_arr` is freshly allocated
-            // and disjoint from all input arrays.
+            // Safety: all input owner objects and `out_arr` remain alive on the caller's stack
+            // frame for the entire duration of `py.detach`; `out_arr` is freshly allocated and
+            // disjoint from all input arrays.
             let inputs: Vec<&[f64]> = input_ptrs
                 .iter()
                 .map(|&(p, l)| unsafe { std::slice::from_raw_parts(p as *const f64, l) })
@@ -896,7 +926,6 @@ impl CompiledExpr {
             vm.eval_batch(&inputs, out_slice, parallel)
         });
 
-        drop(out_buf);
         drop(holds);
         eval_res.map_err(map_arena_err)?;
         Ok(out_arr.unbind())

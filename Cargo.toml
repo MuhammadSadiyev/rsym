@@ -26,7 +26,7 @@ dashu-int = "0.4"
 dashu-ratio = "0.4"
 rayon = "1.12"
 criterion = "0.8"
-pyo3 = { version = "0.30", features = ["abi3-py312", "generate-import-lib"] }
+pyo3 = { version = "0.30", features = ["abi3-py39", "generate-import-lib"] }
 
 [profile.release]
 lto = "thin"

@@ -544,7 +544,7 @@ pub(crate) fn capture_sympy_ir<'py>(
         if let Ok(small) = obj.extract::<i64>() {
             PyAstNode::SmallInt(small)
         } else {
-            let s: String = obj.str()?.to_str()?.to_owned();
+            let s: String = obj.str()?.extract()?;
             let big =
                 IBig::from_str(&s).map_err(|e| PyValueError::new_err(format!("invalid int: {e}")))?;
             PyAstNode::BigInt(big)
@@ -557,8 +557,8 @@ pub(crate) fn capture_sympy_ir<'py>(
         if let (Ok(p), Ok(q)) = (p_obj.extract::<i64>(), q_obj.extract::<i64>()) {
             PyAstNode::SmallRat(p, q)
         } else {
-            let ps: String = p_obj.str()?.to_str()?.to_owned();
-            let qs: String = q_obj.str()?.to_str()?.to_owned();
+            let ps: String = p_obj.str()?.extract()?;
+            let qs: String = q_obj.str()?.extract()?;
             let p = IBig::from_str(&ps)
                 .map_err(|e| PyValueError::new_err(format!("invalid rational p: {e}")))?;
             let q = UBig::from_str(&qs)

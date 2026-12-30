@@ -1,6 +1,6 @@
 # rsym
 
-High-performance, arena-backed symbolic mathematics engine written in Rust with `PyO3` (`abi3-py312`) Python bindings.
+High-performance, arena-backed symbolic mathematics engine written in Rust with `PyO3` (`abi3-py39`) Python bindings.
 
 `rsym` is designed around deterministic performance, compact memory layout, strict SymPy 1.14 oracle verification, and **built-in DoS safety** (explicit node, pool, step, basis, and coefficient-bit budgets).
 
@@ -99,8 +99,10 @@ All benchmarks construct a fresh `rsym.Context()` per iteration, clear SymPy's `
 | Phase | Workload | `rsym` | Competitor | Speedup |
 |---|---|---:|---:|---:|
 | Phase 1 | B1 Parse (41 KB) | 97.9 MB/s | — | — |
-| Phase 1 | B6-ZZ `mul` (4-var) | 0.21 ms | SymPy `Poly` | **106.8×** |
-| Phase 1 | B7b pure arithmetic DAG (`10^6` pts, 1T / 12T) | — | NumPy | **4.84× / 17.5×** |
+| Phase 1 | B2a / B2b `expand_poly` | 0.406 / 0.770 ms | SymEngine / SymPy | **5.28×–7.94× SE / 677×–827× SP** |
+| Phase 1 | B6-ZZ `mul` / `try_div_exact` (4-var) | 0.067 / 0.356 ms | SymPy `Poly` | **122.0× / 86.0×** |
+| Phase 1 | B6-QQ `mul` / `try_div_exact` (4-var) | 0.065 / 0.363 ms | SymPy `Poly` | **420.7× / 80.4×** |
+| Phase 1 | B7b pure arithmetic DAG (`10^6` pts, 1T / 12T) | 28.98 / 6.43 ms | NumPy (`402.63 ms`) | **13.89× / 62.6×** |
 | Phase 2C | `Cyclic-5` reduced Gröbner (`grevlex`) | — | SymPy `sp.groebner` | **307.9×** |
 | Phase 2C | `Noon-3` / `Katsura-5` (`grevlex`) | — | SymPy `sp.groebner` | **124.7× / 89.3×** |
 | Phase 3A | `6-DOF` Jacobian | — | SymPy `sp.Matrix` | **476×** |

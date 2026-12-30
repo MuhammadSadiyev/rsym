@@ -491,7 +491,7 @@ pub(crate) fn extract_py_operand_opt(
         if let Ok(small) = obj.extract::<i64>() {
             return Ok(Some(PyOperand::SmallInt(small)));
         }
-        let s: String = obj.str()?.to_str()?.to_owned();
+        let s: String = obj.str()?.extract()?;
         let big =
             IBig::from_str(&s).map_err(|e| PyValueError::new_err(format!("invalid int: {e}")))?;
         return Ok(Some(PyOperand::BigInt(big)));
