@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rsym-core",
+    "crates/rsym-polys",
+    "crates/rsym-py",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+hashbrown = "0.15"
+rustc-hash = "2"
+dashu-int = "0.4"
+dashu-ratio = "0.4"
+pyo3 = { version = "0.30", features = ["abi3-py312", "generate-import-lib"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

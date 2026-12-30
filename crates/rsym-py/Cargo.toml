@@ -1,0 +1,18 @@
+[package]
+name = "rsym-py"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "rsym"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+dashu-int = { workspace = true }
+pyo3 = { workspace = true }
+rsym-core = { path = "../rsym-core" }
+rsym-polys = { path = "../rsym-polys" }

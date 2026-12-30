@@ -1,0 +1,7 @@
+[package]
+name = "rsym-polys"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rsym-core = { path = "../rsym-core" }
