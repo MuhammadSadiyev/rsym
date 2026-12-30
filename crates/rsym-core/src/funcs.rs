@@ -146,6 +146,15 @@ impl Arena {
     pub fn atan(&mut self, arg: ExprId) -> Result<ExprId, ArenaError> {
         self.unary_fn(UnaryOp::Atan, arg)
     }
+    pub fn sign(&mut self, arg: ExprId) -> Result<ExprId, ArenaError> {
+        self.unary_fn(UnaryOp::Sign, arg)
+    }
+    /// Cotangent desugared canonically to `cos(arg) / sin(arg)`.
+    pub fn cot(&mut self, arg: ExprId) -> Result<ExprId, ArenaError> {
+        let c = self.cos(arg)?;
+        let s = self.sin(arg)?;
+        self.div(c, s)
+    }
 
     pub fn unary_fn(&mut self, op: UnaryOp, arg: ExprId) -> Result<ExprId, ArenaError> {
         if matches!(self.node(arg), ExprNode::Const(MathConst::NaN)) {
@@ -165,6 +174,7 @@ impl Arena {
             UnaryOp::Asin => self.eval_asin(arg),
             UnaryOp::Acos => self.eval_acos(arg),
             UnaryOp::Atan => self.eval_atan(arg),
+            UnaryOp::Sign => self.eval_sign(arg),
         }
     }
 
@@ -706,5 +716,108 @@ impl Arena {
         self.scratch_args.push(expr);
         self.scratch_args.extend_from_slice(vars);
         self.intern_nary_fn_from_scratch(NaryOp::Derivative, mark)
+    }
+
+    fn eval_sign(&mut self, arg: ExprId) -> Result<ExprId, ArenaError> {
+        if num::is_number(self, arg) {
+            if num::is_any_zero(self, arg) {
+                return self.intern_int(0);
+            }
+            return self.intern_int(if num::is_negative_num(self, arg) { -1 } else { 1 });
+        }
+        match *self.node(arg) {
+            ExprNode::Const(MathConst::Inf) => return self.intern_int(1),
+            ExprNode::Const(MathConst::NegInf) => return self.intern_int(-1),
+            ExprNode::Const(MathConst::Pi | MathConst::E) => return self.intern_int(1),
+            ExprNode::Const(MathConst::NaN) => return self.intern_const(MathConst::NaN),
+            ExprNode::Const(MathConst::Zoo) => return self.intern_const(MathConst::NaN),
+            _ => {}
+        }
+        if self.is_positive(arg) == TriBool::True {
+            return self.intern_int(1);
+        }
+        if self.is_negative(arg) == TriBool::True {
+            return self.intern_int(-1);
+        }
+        if self.is_zero(arg) == TriBool::True {
+            return self.intern_int(0);
+        }
+        if could_extract_minus_sign(self, arg) {
+            let neg_arg = self.neg(arg)?;
+            let inner = self.sign(neg_arg)?;
+            return self.neg(inner);
+        }
+        self.intern_unary_fn_raw(UnaryOp::Sign, arg)
+    }
+
+    /// Constructs a SymPy-compatible Big-O term:
+    /// - `var_point = None` -> `O(expr)` (centered at 0)
+    /// - `var_point = Some((var, point))` -> `O(expr, (var, point))`
+    pub fn order(
+        &mut self,
+        expr: ExprId,
+        var_point: Option<(ExprId, ExprId)>,
+    ) -> Result<ExprId, ArenaError> {
+        let mark = self.scratch_args.len();
+        self.scratch_args.push(expr);
+        if let Some((var, point)) = var_point
+            && !num::is_exact_zero(self, point)
+        {
+            self.scratch_args.push(var);
+            self.scratch_args.push(point);
+        }
+        self.intern_nary_fn_from_scratch(NaryOp::Order, mark)
+    }
+
+    /// Returns `true` if `id` is an `Order(...)` node or a product containing one.
+    pub fn is_order_term(&self, id: ExprId) -> bool {
+        match *self.node(id) {
+            ExprNode::NaryFn {
+                op: NaryOp::Order, ..
+            } => true,
+            ExprNode::Mul { comm, .. } => self
+                .pow_terms(comm)
+                .iter()
+                .any(|p| matches!(self.node(p.base), ExprNode::NaryFn { op: NaryOp::Order, .. })),
+            _ => false,
+        }
+    }
+
+    /// Removes top-level `O(...)` terms from an expression (matching SymPy `Expr.removeO()`).
+    pub fn remove_o(&mut self, id: ExprId) -> Result<ExprId, ArenaError> {
+        if self.is_order_term(id) {
+            return self.intern_int(0);
+        }
+        if let ExprNode::Add { coeff, terms } = *self.node(id) {
+            let slice = self.add_terms(terms).to_vec();
+            if slice.iter().any(|t| self.is_order_term(t.term)) {
+                let mut keep = Vec::with_capacity(slice.len() + 1);
+                if !num::is_exact_zero(self, coeff) {
+                    keep.push(coeff);
+                }
+                for t in slice {
+                    if !self.is_order_term(t.term) {
+                        keep.push(self.mul(t.coeff, t.term)?);
+                    }
+                }
+                return if keep.is_empty() {
+                    self.intern_int(0)
+                } else {
+                    self.add_many(&keep)
+                };
+            }
+        }
+        Ok(id)
+    }
+
+    /// Constructs `AccumBounds(lo, hi)` (collapsing to `lo` when `lo == hi`).
+    pub fn accum_bounds(&mut self, lo: ExprId, hi: ExprId) -> Result<ExprId, ArenaError> {
+        if lo == hi {
+            return Ok(lo);
+        }
+        let mark = self.scratch_args.len();
+        self.scratch_args.push(lo);
+        self.scratch_args.push(hi);
+        self.intern_nary_fn_from_scratch(NaryOp::AccumBounds, mark)
     }
 }

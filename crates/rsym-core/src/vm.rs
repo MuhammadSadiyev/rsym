@@ -52,6 +52,7 @@ enum Inst {
     Asin { dst: u16, a: u16 },
     Acos { dst: u16, a: u16 },
     Atan { dst: u16, a: u16 },
+    Sign { dst: u16, a: u16 },
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -84,6 +85,7 @@ enum VInst {
     Asin(u32),
     Acos(u32),
     Atan(u32),
+    Sign(u32),
 }
 
 impl VInst {
@@ -116,7 +118,8 @@ impl VInst {
             | VInst::Tanh(a)
             | VInst::Asin(a)
             | VInst::Acos(a)
-            | VInst::Atan(a) => [Some(a), None],
+            | VInst::Atan(a)
+            | VInst::Sign(a) => [Some(a), None],
         }
     }
 
@@ -150,6 +153,7 @@ impl VInst {
             VInst::Asin(a) => Inst::Asin { dst, a: phys[a as usize] },
             VInst::Acos(a) => Inst::Acos { dst, a: phys[a as usize] },
             VInst::Atan(a) => Inst::Atan { dst, a: phys[a as usize] },
+            VInst::Sign(a) => Inst::Sign { dst, a: phys[a as usize] },
         }
     }
 }
@@ -241,6 +245,10 @@ impl CompiledExpr {
                 Inst::Asin { dst, a } => regs[dst as usize] = regs[a as usize].asin(),
                 Inst::Acos { dst, a } => regs[dst as usize] = regs[a as usize].acos(),
                 Inst::Atan { dst, a } => regs[dst as usize] = regs[a as usize].atan(),
+                Inst::Sign { dst, a } => {
+                    let v = regs[a as usize];
+                    regs[dst as usize] = if v == 0.0 { 0.0 } else { v.signum() };
+                }
             }
         }
         regs[self.out_reg as usize]
@@ -522,6 +530,15 @@ impl CompiledExpr {
                         d[i] = x[i].atan();
                     }
                 }
+                Inst::Sign { dst, a } => {
+                    let [d, x] = regs
+                        .get_disjoint_mut([dst as usize, a as usize])
+                        .expect("dst != src");
+                    for i in 0..VM_TILE {
+                        let v = x[i];
+                        d[i] = if v == 0.0 { 0.0 } else { v.signum() };
+                    }
+                }
             }
         }
     }
@@ -782,9 +799,12 @@ impl Arena {
                                 stack.push((a, false));
                             }
                         }
-                        NaryOp::Derivative | NaryOp::User(_) => {
+                        NaryOp::Derivative
+                        | NaryOp::Order
+                        | NaryOp::AccumBounds
+                        | NaryOp::User(_) => {
                             return Err(ArenaError::InvalidArgument(
-                                "cannot compile unevaluated Derivative or user function".into(),
+                                "cannot compile unevaluated Derivative, Order, AccumBounds, or user function".into(),
                             ));
                         }
                     },
@@ -865,6 +885,7 @@ impl Arena {
                             UnaryOp::Asin => VInst::Asin(av),
                             UnaryOp::Acos => VInst::Acos(av),
                             UnaryOp::Atan => VInst::Atan(av),
+                            UnaryOp::Sign => VInst::Sign(av),
                         };
                         builder.emit(inst)
                     }
@@ -888,7 +909,10 @@ impl Arena {
                                 }
                                 acc
                             }
-                            NaryOp::Derivative | NaryOp::User(_) => unreachable!(),
+                            NaryOp::Derivative
+                            | NaryOp::Order
+                            | NaryOp::AccumBounds
+                            | NaryOp::User(_) => unreachable!(),
                         }
                     }
                     ExprNode::Add { coeff, terms } => {

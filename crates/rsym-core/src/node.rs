@@ -137,6 +137,7 @@ pub enum UnaryOp {
     Asin,
     Acos,
     Atan,
+    Sign,
 }
 
 /// Statically dispatched N-ary functions (zero `dyn Function` overhead).
@@ -146,6 +147,8 @@ pub enum NaryOp {
     Min,
     Max,
     Derivative,
+    Order,
+    AccumBounds,
     User(FuncId),
 }
 

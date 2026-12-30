@@ -294,7 +294,8 @@ impl Arena {
                 | UnaryOp::Sinh
                 | UnaryOp::Cosh
                 | UnaryOp::Tanh
-                | UnaryOp::Atan => self.is_real(arg),
+                | UnaryOp::Atan
+                | UnaryOp::Sign => self.is_real(arg),
                 UnaryOp::Log => {
                     if self.is_positive(arg) == TriBool::True {
                         TriBool::True
@@ -399,6 +400,14 @@ impl Arena {
                 UnaryOp::Abs => {
                     if self.is_zero(arg) == TriBool::False {
                         TriBool::True
+                    } else {
+                        TriBool::Unknown
+                    }
+                }
+                UnaryOp::Log => {
+                    if num::is_number(self, arg) {
+                        let v = num::to_f64(self, arg);
+                        TriBool::from_bool(v > 1.0)
                     } else {
                         TriBool::Unknown
                     }

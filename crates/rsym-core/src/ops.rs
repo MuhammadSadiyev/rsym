@@ -331,6 +331,16 @@ impl Arena {
                                 }
                             }
                         }
+                        crate::node::NaryOp::Order => {
+                            if slice.len() != 1 && slice.len() != 3 {
+                                return Err("Order must have 1 or 3 args".into());
+                            }
+                        }
+                        crate::node::NaryOp::AccumBounds => {
+                            if slice.len() != 2 {
+                                return Err("AccumBounds must have exactly 2 args".into());
+                            }
+                        }
                         crate::node::NaryOp::User(_) => {}
                     }
                     for &a in slice {
@@ -597,8 +607,211 @@ impl Arena {
 
         live.sort_unstable_by_key(|t| t.term);
 
+        // Big-O merging & absorption (skipped on the hot path when no Order terms exist).
+        if live.iter().any(|t| self.is_order_term(t.term)) {
+            return self.finalize_add_with_order(const_coeff, live);
+        }
+
         let mark = self.scratch_add.len();
         self.scratch_add.extend_from_slice(&live);
+        self.intern_add_from_scratch(const_coeff, mark)
+    }
+
+    /// Parses a univariate `O(base**n)` or `O(base**n, (var, point))` into `(base, var, point, exp_num, exp_den)`.
+    fn parse_order_spec(
+        &self,
+        id: ExprId,
+    ) -> Option<(ExprId, Option<ExprId>, Option<ExprId>, i128, u128)> {
+        let ExprNode::NaryFn {
+            op: crate::node::NaryOp::Order,
+            args,
+        } = *self.node(id)
+        else {
+            return None;
+        };
+        let slice = self.expr_args(args);
+        let (arg0, var, pt) = match slice.len() {
+            1 => (slice[0], None, None),
+            3 => (slice[0], Some(slice[1]), Some(slice[2])),
+            _ => return None,
+        };
+        let (base, en, ed) = self.extract_base_rat_exp(arg0)?;
+        Some((base, var, pt, en, ed))
+    }
+
+    fn extract_base_rat_exp(&self, id: ExprId) -> Option<(ExprId, i128, u128)> {
+        match *self.node(id) {
+            ExprNode::Pow { base, exp } => {
+                if let Some(k) = num::as_i64(self, exp) {
+                    Some((base, k as i128, 1))
+                } else if let Some((p, q)) = num::as_small_rat(self, exp) {
+                    Some((base, p as i128, q as u128))
+                } else {
+                    None
+                }
+            }
+            _ => Some((id, 1, 1)),
+        }
+    }
+
+    fn cmp_rat_i128(n1: i128, d1: u128, n2: i128, d2: u128) -> std::cmp::Ordering {
+        // Safe for typical small series exponents; widen if needed.
+        if let (Some(lhs), Some(rhs)) = (n1.checked_mul(d2 as i128), n2.checked_mul(d1 as i128)) {
+            lhs.cmp(&rhs)
+        } else {
+            let f1 = (n1 as f64) / (d1 as f64);
+            let f2 = (n2 as f64) / (d2 as f64);
+            f1.total_cmp(&f2)
+        }
+    }
+
+    fn finalize_add_with_order(
+        &mut self,
+        mut const_coeff: ExprId,
+        live: Vec<AddTerm>,
+    ) -> Result<ExprId, ArenaError> {
+        let one = self.intern_int(1)?;
+        let zero = self.intern_int(0)?;
+        // Deduplicate & merge `Order` terms by `(base, var, point)` keeping the minimum exponent.
+        let mut merged_orders: Vec<(ExprId, Option<ExprId>, Option<ExprId>, i128, u128, ExprId)> =
+            Vec::new();
+        let mut other_orders: Vec<ExprId> = Vec::new();
+        let mut normals: Vec<AddTerm> = Vec::new();
+
+        for t in live {
+            if matches!(
+                self.node(t.term),
+                ExprNode::NaryFn {
+                    op: crate::node::NaryOp::Order, ..
+                }
+            ) {
+                if let Some((base, var, pt, en, ed)) = self.parse_order_spec(t.term) {
+                    let is_at_inf = pt.is_some_and(|p| {
+                        matches!(
+                            self.node(p),
+                            ExprNode::Const(MathConst::Inf | MathConst::NegInf)
+                        )
+                    });
+                    if let Some(existing) = merged_orders
+                        .iter_mut()
+                        .find(|(b, v, p, _, _, _)| *b == base && *v == var && *p == pt)
+                    {
+                        let ord = Self::cmp_rat_i128(en, ed, existing.3, existing.4);
+                        let take_new = if is_at_inf { ord.is_gt() } else { ord.is_lt() };
+                        if take_new {
+                            existing.3 = en;
+                            existing.4 = ed;
+                            existing.5 = t.term;
+                        }
+                    } else {
+                        merged_orders.push((base, var, pt, en, ed, t.term));
+                    }
+                } else if !other_orders.contains(&t.term) {
+                    other_orders.push(t.term);
+                }
+            } else {
+                normals.push(t);
+            }
+        }
+
+        // Absorb normal terms dominated by any univariate `O(base**min_n)`.
+        let mut kept: Vec<AddTerm> = Vec::with_capacity(normals.len() + merged_orders.len() + other_orders.len());
+        for t in normals {
+            let mut absorbed = false;
+            for &(base, var, pt, min_n, min_d, _) in &merged_orders {
+                let is_at_inf = pt.is_some_and(|p| {
+                    matches!(
+                        self.node(p),
+                        ExprNode::Const(MathConst::Inf | MathConst::NegInf)
+                    )
+                });
+                let target_sym = var.unwrap_or(base);
+                // Direct `c * base**k` check.
+                if let Some((tb, tn, td)) = self.extract_base_rat_exp(t.term)
+                    && tb == base
+                {
+                    let ord = Self::cmp_rat_i128(tn, td, min_n, min_d);
+                    if if is_at_inf { ord.is_le() } else { ord.is_ge() } {
+                        absorbed = true;
+                        break;
+                    }
+                }
+                // Product `c * base**k` where `c` is independent of `target_sym` (for centered-at-0).
+                if pt.is_none()
+                    && let ExprNode::Mul { comm, noncomm, .. } = *self.node(t.term)
+                    && noncomm.is_empty()
+                {
+                    let pts = self.pow_terms(comm);
+                    let mut exp_of_base: Option<(i128, u128)> = None;
+                    let mut other_has_sym = false;
+                    for p in pts {
+                        if p.base == base {
+                            if let Some(k) = num::as_i64(self, p.exp) {
+                                exp_of_base = Some((k as i128, 1));
+                            } else if let Some((pn, pd)) = num::as_small_rat(self, p.exp) {
+                                exp_of_base = Some((pn as i128, pd as u128));
+                            }
+                        } else if p.base == target_sym {
+                            other_has_sym = true;
+                        }
+                    }
+                    if !other_has_sym
+                        && let Some((tn, td)) = exp_of_base
+                        && Self::cmp_rat_i128(tn, td, min_n, min_d).is_ge()
+                    {
+                        absorbed = true;
+                        break;
+                    }
+                }
+            }
+            if !absorbed {
+                kept.push(t);
+            }
+        }
+
+        // Absorb constant term if any centered-at-0 order has exponent `<= 0`
+        // or any `x -> ±oo` order has exponent `>= 0`.
+        if !num::is_exact_zero(self, const_coeff)
+            && merged_orders.iter().any(|(_, _, pt, min_n, _, _)| {
+                let is_at_inf = pt.is_some_and(|p| {
+                    matches!(
+                        self.node(p),
+                        ExprNode::Const(MathConst::Inf | MathConst::NegInf)
+                    )
+                });
+                (pt.is_none() && *min_n <= 0) || (is_at_inf && *min_n >= 0)
+            })
+        {
+            const_coeff = zero;
+        }
+
+        for (_, _, _, _, _, oid) in merged_orders {
+            kept.push(AddTerm {
+                term: oid,
+                coeff: one,
+            });
+        }
+        for oid in other_orders {
+            kept.push(AddTerm {
+                term: oid,
+                coeff: one,
+            });
+        }
+
+        if kept.is_empty() {
+            return Ok(const_coeff);
+        }
+        if num::is_exact_zero(self, const_coeff) && kept.len() == 1 {
+            let t = kept[0];
+            return if num::is_exact_one(self, t.coeff) {
+                Ok(t.term)
+            } else {
+                self.mul(t.coeff, t.term)
+            };
+        }
+        kept.sort_unstable_by_key(|t| t.term);
+        let mark = self.scratch_add.len();
+        self.scratch_add.extend_from_slice(&kept);
         self.intern_add_from_scratch(const_coeff, mark)
     }
 
@@ -935,6 +1148,21 @@ impl Arena {
                 self.pow(b, e)?
             };
             nc_factors.push(item);
+        }
+
+        // Absorb finite non-zero scalar into a lone `Order(...)` node: `2*O(x**3) -> O(x**3)`.
+        if !num::is_exact_one(self, coeff)
+            && nc_factors.is_empty()
+            && comm_factors.len() == 1
+            && num::is_exact_one(self, comm_factors[0].exp)
+            && matches!(
+                self.node(comm_factors[0].base),
+                ExprNode::NaryFn {
+                    op: crate::node::NaryOp::Order, ..
+                }
+            )
+        {
+            return Ok(comm_factors[0].base);
         }
 
         // Distribute a scalar coeff across a single Add factor (both commutative AND

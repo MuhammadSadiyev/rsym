@@ -27,6 +27,69 @@ use rsym_core::{
 };
 use rustc_hash::FxHashMap;
 
+fn map_calculus_err(err: rsym_calculus::CalculusError) -> PyErr {
+    match err {
+        rsym_calculus::CalculusError::BudgetExceeded { kind, limit } => {
+            PyMemoryError::new_err(format!("calculus budget exceeded ({kind}, limit: {limit})"))
+        }
+        rsym_calculus::CalculusError::NotImplemented(msg) => PyNotImplementedError::new_err(msg),
+        rsym_calculus::CalculusError::PoleError(msg) => PyValueError::new_err(format!("pole error: {msg}")),
+        rsym_calculus::CalculusError::LimitDoesNotExist(msg) => PyValueError::new_err(msg),
+        rsym_calculus::CalculusError::IndeterminateSign(msg) => {
+            PyValueError::new_err(format!("indeterminate sign: {msg}"))
+        }
+        rsym_calculus::CalculusError::InvalidArgument(msg) => PyValueError::new_err(msg),
+        rsym_calculus::CalculusError::Poly(e) => map_poly_err(e),
+        rsym_calculus::CalculusError::Arena(e) => map_arena_err(e),
+    }
+}
+
+fn find_free_symbols(arena: &Arena, root: ExprId) -> Vec<ExprId> {
+    let mut visited = rustc_hash::FxHashSet::default();
+    let mut syms = Vec::new();
+    let mut seen_syms = rustc_hash::FxHashSet::default();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match *arena.node(id) {
+            ExprNode::Symbol(_) => {
+                if seen_syms.insert(id) {
+                    syms.push(id);
+                }
+            }
+            ExprNode::Pow { base, exp } => {
+                stack.push(base);
+                stack.push(exp);
+            }
+            ExprNode::UnaryFn { arg, .. } => stack.push(arg),
+            ExprNode::NaryFn { args, .. } => stack.extend_from_slice(arena.expr_args(args)),
+            ExprNode::Add { coeff, terms } => {
+                stack.push(coeff);
+                for t in arena.add_terms(terms) {
+                    stack.push(t.coeff);
+                    stack.push(t.term);
+                }
+            }
+            ExprNode::Mul {
+                coeff,
+                comm,
+                noncomm,
+            } => {
+                stack.push(coeff);
+                for p in arena.pow_terms(comm) {
+                    stack.push(p.base);
+                    stack.push(p.exp);
+                }
+                stack.extend_from_slice(arena.expr_args(noncomm));
+            }
+            _ => {}
+        }
+    }
+    syms
+}
+
 fn map_arena_err(err: ArenaError) -> PyErr {
     match err {
         ArenaError::NodeBudgetExceeded { limit } => {
@@ -512,6 +575,10 @@ struct SymPySingletons<'py> {
     asin_cls: Bound<'py, PyAny>,
     acos_cls: Bound<'py, PyAny>,
     atan_cls: Bound<'py, PyAny>,
+    sign_cls: Bound<'py, PyAny>,
+    cot_cls: Bound<'py, PyAny>,
+    order_cls: Bound<'py, PyAny>,
+    accum_bounds_cls: Bound<'py, PyAny>,
     atan2_cls: Bound<'py, PyAny>,
     min_cls: Bound<'py, PyAny>,
     max_cls: Bound<'py, PyAny>,
@@ -549,6 +616,10 @@ impl<'py> SymPySingletons<'py> {
             asin_cls: sympy.getattr("asin")?,
             acos_cls: sympy.getattr("acos")?,
             atan_cls: sympy.getattr("atan")?,
+            sign_cls: sympy.getattr("sign")?,
+            cot_cls: sympy.getattr("cot")?,
+            order_cls: sympy.getattr("Order")?,
+            accum_bounds_cls: sympy.getattr("AccumBounds")?,
             atan2_cls: sympy.getattr("atan2")?,
             min_cls: sympy.getattr("Min")?,
             max_cls: sympy.getattr("Max")?,
@@ -577,6 +648,7 @@ impl<'py> SymPySingletons<'py> {
             UnaryOp::Asin => &self.asin_cls,
             UnaryOp::Acos => &self.acos_cls,
             UnaryOp::Atan => &self.atan_cls,
+            UnaryOp::Sign => &self.sign_cls,
         }
     }
 }
@@ -675,18 +747,37 @@ fn build_sympy_from_snapshot<'py>(
                     .iter()
                     .map(|&i| built[i as usize].as_ref().unwrap().clone_ref(py))
                     .collect();
-                let tuple = PyTuple::new(py, py_args)?;
-                let kwargs = PyDict::new(py);
-                kwargs.set_item("evaluate", evaluate)?;
                 match op {
-                    NaryOp::Atan2 => sp.atan2_cls.call(tuple, Some(&kwargs))?.unbind(),
-                    NaryOp::Min => sp.min_cls.call(tuple, Some(&kwargs))?.unbind(),
-                    NaryOp::Max => sp.max_cls.call(tuple, Some(&kwargs))?.unbind(),
-                    NaryOp::Derivative => sp.deriv_cls.call(tuple, Some(&kwargs))?.unbind(),
-                    NaryOp::User(_) => {
-                        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                            "user function export not implemented",
-                        ));
+                    NaryOp::Order => match py_args.len() {
+                        1 => sp.order_cls.call1((py_args[0].clone_ref(py),))?.unbind(),
+                        3 => {
+                            let vp = (py_args[1].clone_ref(py), py_args[2].clone_ref(py));
+                            sp.order_cls.call1((py_args[0].clone_ref(py), vp))?.unbind()
+                        }
+                        _ => {
+                            return Err(PyValueError::new_err("Order expects 1 or 3 arguments"));
+                        }
+                    },
+                    NaryOp::AccumBounds => sp
+                        .accum_bounds_cls
+                        .call1((py_args[0].clone_ref(py), py_args[1].clone_ref(py)))?
+                        .unbind(),
+                    _ => {
+                        let tuple = PyTuple::new(py, py_args)?;
+                        let kwargs = PyDict::new(py);
+                        kwargs.set_item("evaluate", evaluate)?;
+                        match op {
+                            NaryOp::Atan2 => sp.atan2_cls.call(tuple, Some(&kwargs))?.unbind(),
+                            NaryOp::Min => sp.min_cls.call(tuple, Some(&kwargs))?.unbind(),
+                            NaryOp::Max => sp.max_cls.call(tuple, Some(&kwargs))?.unbind(),
+                            NaryOp::Derivative => sp.deriv_cls.call(tuple, Some(&kwargs))?.unbind(),
+                            NaryOp::Order | NaryOp::AccumBounds => unreachable!(),
+                            NaryOp::User(_) => {
+                                return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                                    "user function export not implemented",
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -847,6 +938,40 @@ fn capture_sympy_ir<'py>(
             }
         }
         PyAstNode::NaryFn(NaryOp::Derivative, args)
+    } else if obj.is_instance(&sp.order_cls)? {
+        let expr_id = capture_sympy_ir(&obj.getattr("expr")?, sp, memo, out)?;
+        let vars = obj.getattr("variables")?;
+        let point = obj.getattr("point")?;
+        let vars_len: usize = vars.len()?;
+        if vars_len == 1 {
+            let p0 = point.get_item(0)?;
+            let is_zero = p0.eq(0)?;
+            if !is_zero {
+                let v_id = capture_sympy_ir(&vars.get_item(0)?, sp, memo, out)?;
+                let p_id = capture_sympy_ir(&p0, sp, memo, out)?;
+                PyAstNode::NaryFn(NaryOp::Order, vec![expr_id, v_id, p_id])
+            } else {
+                PyAstNode::NaryFn(NaryOp::Order, vec![expr_id])
+            }
+        } else {
+            PyAstNode::NaryFn(NaryOp::Order, vec![expr_id])
+        }
+    } else if obj.is_instance(&sp.accum_bounds_cls)? {
+        let lo = capture_sympy_ir(&obj.getattr("min")?, sp, memo, out)?;
+        let hi = capture_sympy_ir(&obj.getattr("max")?, sp, memo, out)?;
+        PyAstNode::NaryFn(NaryOp::AccumBounds, vec![lo, hi])
+    } else if obj.is_instance(&sp.cot_cls)? {
+        let arg_obj = obj.getattr("args")?.get_item(0)?;
+        let a = capture_sympy_ir(&arg_obj, sp, memo, out)?;
+        let c_idx = out.len() as u32;
+        out.push(PyAstNode::UnaryFn(UnaryOp::Cos, a));
+        let s_idx = out.len() as u32;
+        out.push(PyAstNode::UnaryFn(UnaryOp::Sin, a));
+        let neg1_idx = out.len() as u32;
+        out.push(PyAstNode::SmallInt(-1));
+        let inv_s_idx = out.len() as u32;
+        out.push(PyAstNode::Pow(s_idx, neg1_idx));
+        PyAstNode::Mul(vec![c_idx, inv_s_idx])
     } else {
         let unary_ops = [
             (UnaryOp::Sin, &sp.sin_cls),
@@ -861,6 +986,7 @@ fn capture_sympy_ir<'py>(
             (UnaryOp::Asin, &sp.asin_cls),
             (UnaryOp::Acos, &sp.acos_cls),
             (UnaryOp::Atan, &sp.atan_cls),
+            (UnaryOp::Sign, &sp.sign_cls),
         ];
         let mut matched = None;
         for (op, cls) in unary_ops {
@@ -915,6 +1041,15 @@ fn lower_ir_into_arena(arena: &mut Arena, nodes: &[PyAstNode], root: u32) -> Res
                     NaryOp::Min => arena.min_many(&mapped)?,
                     NaryOp::Max => arena.max_many(&mapped)?,
                     NaryOp::Derivative => arena.derivative(mapped[0], &mapped[1..])?,
+                    NaryOp::Order => {
+                        let vp = if mapped.len() == 3 {
+                            Some((mapped[1], mapped[2]))
+                        } else {
+                            None
+                        };
+                        arena.order(mapped[0], vp)?
+                    }
+                    NaryOp::AccumBounds => arena.accum_bounds(mapped[0], mapped[1])?,
                     NaryOp::User(_) => return Err(ArenaError::InvalidArgument("unsupported user func".into())),
                 }
             }
@@ -1114,6 +1249,21 @@ impl Context {
     }
     fn atan(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
         self.apply_unary(arg, UnaryOp::Atan)
+    }
+    fn sign(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.apply_unary(arg, UnaryOp::Sign)
+    }
+    fn cot(&self, arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        let a_op = extract_py_operand(&self.inner, arg)?;
+        let mut guard = self.inner.lock_state();
+        let a = intern_operand(&mut guard, a_op).map_err(map_arena_err)?;
+        let res = guard.arena.cot(a).map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
     }
 
     fn atan2(&self, y: &Bound<'_, PyAny>, x: &Bound<'_, PyAny>) -> PyResult<Expr> {
@@ -1911,6 +2061,182 @@ impl Context {
         guard.maybe_safepoint_gc(&self.inner.pending_frees);
         Ok(alloc_matrix_from_dense(&self.inner, &mut guard, h))
     }
+
+    #[pyo3(name = "Order", signature = (expr, *args))]
+    fn order(&self, expr: &Bound<'_, PyAny>, args: &Bound<'_, PyTuple>) -> PyResult<Expr> {
+        let e_op = extract_py_operand(&self.inner, expr)?;
+        let vp_ops = match args.len() {
+            0 => None,
+            1 => {
+                let pair = args.get_item(0)?;
+                let mut it = pair.try_iter()?;
+                let v = it
+                    .next()
+                    .ok_or_else(|| PyValueError::new_err("Order point tuple missing variable"))??;
+                let p = it
+                    .next()
+                    .ok_or_else(|| PyValueError::new_err("Order point tuple missing point"))??;
+                Some((
+                    extract_py_operand(&self.inner, &v)?,
+                    extract_py_operand(&self.inner, &p)?,
+                ))
+            }
+            _ => return Err(PyValueError::new_err("Order expects (expr) or (expr, (var, point))")),
+        };
+        let mut guard = self.inner.lock_state();
+        let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
+        let vp = match vp_ops {
+            None => None,
+            Some((vo, po)) => Some((
+                intern_operand(&mut guard, vo).map_err(map_arena_err)?,
+                intern_operand(&mut guard, po).map_err(map_arena_err)?,
+            )),
+        };
+        let res = guard.arena.order(eid, vp).map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    #[pyo3(name = "AccumBounds")]
+    fn accum_bounds(&self, lo: &Bound<'_, PyAny>, hi: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        let lo_op = extract_py_operand(&self.inner, lo)?;
+        let hi_op = extract_py_operand(&self.inner, hi)?;
+        let mut guard = self.inner.lock_state();
+        let lo_id = intern_operand(&mut guard, lo_op).map_err(map_arena_err)?;
+        let hi_id = intern_operand(&mut guard, hi_op).map_err(map_arena_err)?;
+        let res = guard.arena.accum_bounds(lo_id, hi_id).map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    #[pyo3(signature = (expr, x = None, x0 = None, n = 6, dir = "+"))]
+    fn series(
+        &self,
+        expr: &Bound<'_, PyAny>,
+        x: Option<&Expr>,
+        x0: Option<&Bound<'_, PyAny>>,
+        n: usize,
+        dir: &str,
+    ) -> PyResult<Expr> {
+        let e_op = extract_py_operand(&self.inner, expr)?;
+        if let Some(xs) = x {
+            ensure_same_ctx(&self.inner, &xs.ctx)?;
+        }
+        let x0_op = match x0 {
+            Some(v) => Some(extract_py_operand(&self.inner, v)?),
+            None => None,
+        };
+        let mut guard = self.inner.lock_state();
+        let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
+        let var_id = match x {
+            Some(xs) => guard.get_root(xs.slot),
+            None => {
+                let syms = find_free_symbols(&guard.arena, eid);
+                match syms.len() {
+                    0 => {
+                        let slot = guard.alloc_root(eid, &self.inner.pending_frees);
+                        drop(guard);
+                        return Ok(Expr {
+                            ctx: Arc::clone(&self.inner),
+                            slot,
+                        });
+                    }
+                    1 => syms[0],
+                    _ => {
+                        return Err(PyValueError::new_err(
+                            "series() requires explicit variable when expression has >1 free symbols",
+                        ));
+                    }
+                }
+            }
+        };
+        let x0_id = match x0_op {
+            Some(op) => intern_operand(&mut guard, op).map_err(map_arena_err)?,
+            None => guard.arena.intern_int(0).map_err(map_arena_err)?,
+        };
+        let res = rsym_calculus::series(
+            &mut guard.arena,
+            eid,
+            var_id,
+            x0_id,
+            n,
+            dir,
+            rsym_calculus::SeriesBudget::default(),
+        )
+        .map_err(map_calculus_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    fn leadterm(&self, expr: &Bound<'_, PyAny>, x: &Expr) -> PyResult<(Expr, Expr)> {
+        ensure_same_ctx(&self.inner, &x.ctx)?;
+        let e_op = extract_py_operand(&self.inner, expr)?;
+        let mut guard = self.inner.lock_state();
+        let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
+        let vid = guard.get_root(x.slot);
+        let (c_id, e_id) =
+            rsym_calculus::leadterm(&mut guard.arena, eid, vid).map_err(map_calculus_err)?;
+        let c_slot = guard.alloc_root(c_id, &self.inner.pending_frees);
+        let e_slot = guard.alloc_root(e_id, &self.inner.pending_frees);
+        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        drop(guard);
+        Ok((
+            Expr {
+                ctx: Arc::clone(&self.inner),
+                slot: c_slot,
+            },
+            Expr {
+                ctx: Arc::clone(&self.inner),
+                slot: e_slot,
+            },
+        ))
+    }
+
+    #[pyo3(signature = (expr, x, z0, dir = "+"))]
+    fn limit(
+        &self,
+        expr: &Bound<'_, PyAny>,
+        x: &Expr,
+        z0: &Bound<'_, PyAny>,
+        dir: &str,
+    ) -> PyResult<Expr> {
+        ensure_same_ctx(&self.inner, &x.ctx)?;
+        let e_op = extract_py_operand(&self.inner, expr)?;
+        let z0_op = extract_py_operand(&self.inner, z0)?;
+        let mut guard = self.inner.lock_state();
+        let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
+        let vid = guard.get_root(x.slot);
+        let z0_id = intern_operand(&mut guard, z0_op).map_err(map_arena_err)?;
+        let res = rsym_calculus::limit(
+            &mut guard.arena,
+            eid,
+            vid,
+            z0_id,
+            dir,
+            rsym_calculus::LimitBudget::default(),
+        )
+        .map_err(map_calculus_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
 }
 
 /// Root-handle wrapper around a hash-consed [`ExprId`] in a [`Context`].
@@ -2100,6 +2426,82 @@ impl Expr {
             inner: Arc::clone(&self.ctx),
         }
         .apart(self, var)
+    }
+
+    #[pyo3(name = "removeO")]
+    fn remove_o(&self) -> PyResult<Expr> {
+        let mut guard = self.ctx.lock_state();
+        let root = guard.get_root(self.slot);
+        let res = guard.arena.remove_o(root).map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.ctx),
+            slot,
+        })
+    }
+
+    #[pyo3(signature = (x = None, x0 = None, n = 6, dir = "+"))]
+    fn series(
+        &self,
+        py: Python<'_>,
+        x: Option<&Expr>,
+        x0: Option<&Bound<'_, PyAny>>,
+        n: usize,
+        dir: &str,
+    ) -> PyResult<Expr> {
+        let self_obj = Py::new(
+            py,
+            Expr {
+                ctx: Arc::clone(&self.ctx),
+                slot: {
+                    let mut guard = self.ctx.lock_state();
+                    let id = guard.get_root(self.slot);
+                    guard.alloc_root(id, &self.ctx.pending_frees)
+                },
+            },
+        )?;
+        Context {
+            inner: Arc::clone(&self.ctx),
+        }
+        .series(self_obj.bind(py), x, x0, n, dir)
+    }
+
+    fn leadterm(&self, py: Python<'_>, x: &Expr) -> PyResult<(Expr, Expr)> {
+        let self_obj = Py::new(
+            py,
+            Expr {
+                ctx: Arc::clone(&self.ctx),
+                slot: {
+                    let mut guard = self.ctx.lock_state();
+                    let id = guard.get_root(self.slot);
+                    guard.alloc_root(id, &self.ctx.pending_frees)
+                },
+            },
+        )?;
+        Context {
+            inner: Arc::clone(&self.ctx),
+        }
+        .leadterm(self_obj.bind(py), x)
+    }
+
+    #[pyo3(signature = (x, z0, dir = "+"))]
+    fn limit(&self, py: Python<'_>, x: &Expr, z0: &Bound<'_, PyAny>, dir: &str) -> PyResult<Expr> {
+        let self_obj = Py::new(
+            py,
+            Expr {
+                ctx: Arc::clone(&self.ctx),
+                slot: {
+                    let mut guard = self.ctx.lock_state();
+                    let id = guard.get_root(self.slot);
+                    guard.alloc_root(id, &self.ctx.pending_frees)
+                },
+            },
+        )?;
+        Context {
+            inner: Arc::clone(&self.ctx),
+        }
+        .limit(self_obj.bind(py), x, z0, dir)
     }
 
     fn __str__(&self) -> String {
@@ -4353,6 +4755,97 @@ fn hessian(expr: &Expr, vars: &Bound<'_, PyAny>) -> PyResult<Matrix> {
     }
     .hessian(expr, vars)
 }
+#[pyfunction]
+fn sign(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    if let Ok(e) = arg.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .sign(arg);
+    }
+    default_context().sign(arg)
+}
+#[pyfunction]
+fn cot(arg: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    if let Ok(e) = arg.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .cot(arg);
+    }
+    default_context().cot(arg)
+}
+#[pyfunction]
+#[pyo3(name = "Order", signature = (expr, *args))]
+fn py_order(expr: &Bound<'_, PyAny>, args: &Bound<'_, PyTuple>) -> PyResult<Expr> {
+    if let Ok(e) = expr.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .order(expr, args);
+    }
+    default_context().order(expr, args)
+}
+#[pyfunction]
+#[pyo3(name = "AccumBounds")]
+fn py_accum_bounds(lo: &Bound<'_, PyAny>, hi: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    if let Ok(e) = lo.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .accum_bounds(lo, hi);
+    }
+    if let Ok(e) = hi.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .accum_bounds(lo, hi);
+    }
+    default_context().accum_bounds(lo, hi)
+}
+#[pyfunction]
+#[pyo3(signature = (expr, x = None, x0 = None, n = 6, dir = "+"))]
+fn series(
+    expr: &Bound<'_, PyAny>,
+    x: Option<&Expr>,
+    x0: Option<&Bound<'_, PyAny>>,
+    n: usize,
+    dir: &str,
+) -> PyResult<Expr> {
+    if let Ok(e) = expr.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .series(expr, x, x0, n, dir);
+    }
+    if let Some(xs) = x {
+        return Context {
+            inner: Arc::clone(&xs.ctx),
+        }
+        .series(expr, x, x0, n, dir);
+    }
+    default_context().series(expr, x, x0, n, dir)
+}
+#[pyfunction]
+fn leadterm(expr: &Bound<'_, PyAny>, x: &Expr) -> PyResult<(Expr, Expr)> {
+    Context {
+        inner: Arc::clone(&x.ctx),
+    }
+    .leadterm(expr, x)
+}
+#[pyfunction]
+#[pyo3(signature = (expr, x, z0, dir = "+"))]
+fn limit(
+    expr: &Bound<'_, PyAny>,
+    x: &Expr,
+    z0: &Bound<'_, PyAny>,
+    dir: &str,
+) -> PyResult<Expr> {
+    Context {
+        inner: Arc::clone(&x.ctx),
+    }
+    .limit(expr, x, z0, dir)
+}
 
 #[pyfunction]
 fn expr_node_size() -> usize {
@@ -4426,6 +4919,14 @@ fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(eye, m)?)?;
     m.add_function(wrap_pyfunction!(diag, m)?)?;
     m.add_function(wrap_pyfunction!(hessian, m)?)?;
+    m.add_function(wrap_pyfunction!(sign, m)?)?;
+    m.add_function(wrap_pyfunction!(cot, m)?)?;
+    m.add_function(wrap_pyfunction!(py_order, m)?)?;
+    m.add_function(wrap_pyfunction!(py_accum_bounds, m)?)?;
+    m.add_function(wrap_pyfunction!(series, m)?)?;
+    m.add_function(wrap_pyfunction!(leadterm, m)?)?;
+    m.add_function(wrap_pyfunction!(limit, m)?)?;
+    m.add("O", m.getattr("Order")?)?;
     m.add_function(wrap_pyfunction!(py_poly, m)?)?;
     m.add_function(wrap_pyfunction!(expr_node_size, m)?)?;
     m.add_function(wrap_pyfunction!(expr_meta_size, m)?)?;

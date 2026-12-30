@@ -636,6 +636,11 @@ impl<'a, 'b> Parser<'a, 'b> {
             "sin" => self.parse_unary(UnaryOp::Sin),
             "cos" => self.parse_unary(UnaryOp::Cos),
             "tan" => self.parse_unary(UnaryOp::Tan),
+            "cot" => {
+                let arg = self.parse_expr(0)?;
+                self.expect(Token::RParen)?;
+                self.arena.cot(arg)
+            }
             "exp" => self.parse_unary(UnaryOp::Exp),
             "log" => self.parse_unary(UnaryOp::Log),
             "Abs" | "abs" => self.parse_unary(UnaryOp::Abs),
@@ -645,6 +650,28 @@ impl<'a, 'b> Parser<'a, 'b> {
             "asin" => self.parse_unary(UnaryOp::Asin),
             "acos" => self.parse_unary(UnaryOp::Acos),
             "atan" => self.parse_unary(UnaryOp::Atan),
+            "sign" => self.parse_unary(UnaryOp::Sign),
+            "AccumBounds" => {
+                let args = self.parse_arg_list()?;
+                if args.len() != 2 {
+                    return Err(ArenaError::ParseError {
+                        message: "AccumBounds expects exactly 2 arguments".into(),
+                        position: pos,
+                    });
+                }
+                self.arena.accum_bounds(args[0], args[1])
+            }
+            "O" | "Order" => {
+                let args = self.parse_arg_list()?;
+                match args.len() {
+                    1 => self.arena.order(args[0], None),
+                    3 => self.arena.order(args[0], Some((args[1], args[2]))),
+                    _ => Err(ArenaError::ParseError {
+                        message: "Order expects 1 or 3 arguments".into(),
+                        position: pos,
+                    }),
+                }
+            }
             "atan2" => {
                 let args = self.parse_arg_list()?;
                 if args.len() != 2 {

@@ -29,6 +29,7 @@ pub fn unary_op_name(op: UnaryOp) -> &'static str {
         UnaryOp::Asin => "asin",
         UnaryOp::Acos => "acos",
         UnaryOp::Atan => "atan",
+        UnaryOp::Sign => "sign",
     }
 }
 
@@ -195,11 +196,20 @@ fn write_expr(arena: &Arena, id: ExprId, parent_prec: u8, out: &mut String) {
             if need_paren {
                 out.push('(');
             }
-            let mut sorted: Vec<AddTerm> = arena.add_terms(terms).to_vec();
-            sorted.sort_by(|a, b| cmp_display_order(arena, a.term, b.term));
+            let mut normal_terms: Vec<AddTerm> = Vec::with_capacity(terms.len as usize);
+            let mut order_terms: Vec<AddTerm> = Vec::new();
+            for &t in arena.add_terms(terms) {
+                if arena.is_order_term(t.term) {
+                    order_terms.push(t);
+                } else {
+                    normal_terms.push(t);
+                }
+            }
+            normal_terms.sort_by(|a, b| cmp_display_order(arena, a.term, b.term));
+            order_terms.sort_by(|a, b| cmp_display_order(arena, a.term, b.term));
 
             let mut first = true;
-            for t in sorted {
+            for t in normal_terms {
                 let is_neg = num::is_negative_num(arena, t.coeff);
                 if first {
                     first = false;
@@ -235,12 +245,25 @@ fn write_expr(arena: &Arena, id: ExprId, parent_prec: u8, out: &mut String) {
                 }
             }
             if !num::is_exact_zero(arena, coeff) {
-                if num::is_negative_num(arena, coeff) {
+                if first {
+                    first = false;
+                    write_expr(arena, coeff, PREC_ADD, out);
+                } else if num::is_negative_num(arena, coeff) {
                     out.push_str(" - ");
                     out.push_str(&abs_number_str(arena, coeff));
                 } else {
                     out.push_str(" + ");
                     write_expr(arena, coeff, PREC_ADD, out);
+                }
+            }
+            // Big-O terms are ALWAYS printed last (matching SymPy convention).
+            for t in order_terms {
+                if first {
+                    first = false;
+                    write_expr(arena, t.term, PREC_ADD, out);
+                } else {
+                    out.push_str(" + ");
+                    write_expr(arena, t.term, PREC_ADD, out);
                 }
             }
             if need_paren {
@@ -254,16 +277,36 @@ fn write_expr(arena: &Arena, id: ExprId, parent_prec: u8, out: &mut String) {
             out.push(')');
         }
         ExprNode::NaryFn { op, args } => {
+            let slice = arena.expr_args(args);
+            if matches!(op, NaryOp::Order) {
+                out.push_str("O(");
+                if slice.len() == 3 {
+                    write_expr(arena, slice[0], 0, out);
+                    out.push_str(", (");
+                    write_expr(arena, slice[1], 0, out);
+                    out.push_str(", ");
+                    write_expr(arena, slice[2], 0, out);
+                    out.push_str("))");
+                } else if let Some(&e) = slice.first() {
+                    write_expr(arena, e, 0, out);
+                    out.push(')');
+                } else {
+                    out.push(')');
+                }
+                return;
+            }
             let name = match op {
                 NaryOp::Atan2 => "atan2",
                 NaryOp::Min => "Min",
                 NaryOp::Max => "Max",
                 NaryOp::Derivative => "Derivative",
+                NaryOp::AccumBounds => "AccumBounds",
+                NaryOp::Order => unreachable!(),
                 NaryOp::User(_) => "Func",
             };
             out.push_str(name);
             out.push('(');
-            for (i, &a) in arena.expr_args(args).iter().enumerate() {
+            for (i, &a) in slice.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
@@ -285,5 +328,23 @@ fn abs_number_str(arena: &Arena, id: ExprId) -> String {
         }
         ExprNode::Float64(bits) => format!("{:?}", f64::from_bits(bits).abs()),
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assumptions::AssumptionBits;
+
+    #[test]
+    fn order_prints_last_in_add() {
+        let mut arena = Arena::new();
+        let x = arena.intern_symbol("x", AssumptionBits::default_symbol()).unwrap();
+        let one = arena.intern_int(1).unwrap();
+        let five = arena.intern_int(5).unwrap();
+        let x5 = arena.pow(x, five).unwrap();
+        let o = arena.order(x5, None).unwrap();
+        let s = arena.add_many(&[one, x, o]).unwrap();
+        assert!(format_expr(&arena, s).ends_with(" + O(x**5)"), "got: {}", format_expr(&arena, s));
     }
 }

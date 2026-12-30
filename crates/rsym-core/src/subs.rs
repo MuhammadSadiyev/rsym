@@ -135,6 +135,17 @@ impl Arena {
                             NaryOp::Derivative => {
                                 self.derivative(new_args[0], &new_args[1..])?
                             }
+                            NaryOp::Order => {
+                                let vp = if new_args.len() == 3 {
+                                    Some((new_args[1], new_args[2]))
+                                } else {
+                                    None
+                                };
+                                self.order(new_args[0], vp)?
+                            }
+                            NaryOp::AccumBounds => {
+                                self.accum_bounds(new_args[0], new_args[1])?
+                            }
                             NaryOp::User(_) => {
                                 let mark = self.scratch_args.len();
                                 self.scratch_args.extend_from_slice(&new_args);
@@ -675,6 +686,17 @@ impl Arena {
                             NaryOp::Max => self.max_many(&new_args)?,
                             NaryOp::Derivative => {
                                 self.derivative(new_args[0], &new_args[1..])?
+                            }
+                            NaryOp::Order => {
+                                let vp = if new_args.len() == 3 {
+                                    Some((new_args[1], new_args[2]))
+                                } else {
+                                    None
+                                };
+                                self.order(new_args[0], vp)?
+                            }
+                            NaryOp::AccumBounds => {
+                                self.accum_bounds(new_args[0], new_args[1])?
                             }
                             NaryOp::User(_) => {
                                 let mark = self.scratch_args.len();

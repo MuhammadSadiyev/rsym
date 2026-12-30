@@ -45,6 +45,15 @@ pub fn expand(arena: &mut Arena, root: ExprId) -> Result<ExprId, ArenaError> {
                 NaryOp::Min => arena.min_many(&new_args),
                 NaryOp::Max => arena.max_many(&new_args),
                 NaryOp::Derivative => arena.derivative(new_args[0], &new_args[1..]),
+                NaryOp::Order => {
+                    let vp = if new_args.len() == 3 {
+                        Some((new_args[1], new_args[2]))
+                    } else {
+                        None
+                    };
+                    arena.order(new_args[0], vp)
+                }
+                NaryOp::AccumBounds => arena.accum_bounds(new_args[0], new_args[1]),
                 NaryOp::User(_) => Ok(root),
             };
         }

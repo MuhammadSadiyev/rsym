@@ -440,7 +440,7 @@ impl Arena {
                 let neg_one = self.intern_int(-1)?;
                 self.pow(arg, neg_one)?
             }
-            UnaryOp::Abs => return self.derivative(whole, &[var]),
+            UnaryOp::Abs | UnaryOp::Sign => return self.derivative(whole, &[var]),
             UnaryOp::Sinh => self.cosh(arg)?,
             UnaryOp::Cosh => self.sinh(arg)?,
             UnaryOp::Tanh => {
