@@ -93,10 +93,7 @@ pub(crate) fn check_expr_zero(arena: &mut Arena, expr: ExprId, var: ExprId) -> R
     map.insert(arena.unary_fn(UnaryOp::Cos, var)?, arena.div(om_t2, op_t2)?);
     map.insert(arena.unary_fn(UnaryOp::Tan, var)?, arena.div(two_t, om_t2)?);
     let rw = arena.xreplace(s, &map)?;
-    if rw != s && is_zero_exact(arena, rw)? {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(rw != s && is_zero_exact(arena, rw)?)
 }
 
 /// Multiplies an `Add` expression term-by-term by `base**(-min_exp)` for each base
