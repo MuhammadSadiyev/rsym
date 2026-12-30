@@ -134,12 +134,7 @@ impl SymSet {
             SymSet::EmptySet => Some(false),
             SymSet::Complexes => Some(true),
             SymSet::Reals => is_definitely_real(arena, elem),
-            SymSet::FiniteSet(xs) => {
-                if xs.contains(&elem) {
-                    return Some(true);
-                }
-                Some(false)
-            }
+            SymSet::FiniteSet(xs) => Some(xs.contains(&elem)),
             SymSet::FiniteTupleSet(_) => Some(false),
             SymSet::Interval {
                 start,

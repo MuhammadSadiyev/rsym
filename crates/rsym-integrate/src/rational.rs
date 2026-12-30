@@ -804,18 +804,10 @@ fn log_to_atan(
 /// to avoid 50-74 KB Cardano swell.
 fn is_simple_radical_poly(p: &DupZZ) -> bool {
     let d = p.degree();
-    if d <= 2 {
-        return true;
-    }
-    // Binomial `a*t^d + c`
-    if (1..d).all(|i| p.coeffs[i] == IBig::ZERO) {
-        return true;
-    }
-    // Biquadratic `a*t^4 + b*t^2 + c`
-    if d == 4 && p.coeffs[1] == IBig::ZERO && p.coeffs[3] == IBig::ZERO {
-        return true;
-    }
-    false
+    // Degree <= 2, binomial `a*t^d + c`, or biquadratic `a*t^4 + b*t^2 + c`.
+    d <= 2
+        || (1..d).all(|i| p.coeffs[i] == IBig::ZERO)
+        || (d == 4 && p.coeffs[1] == IBig::ZERO && p.coeffs[3] == IBig::ZERO)
 }
 
 fn is_positive_real_const(arena: &Arena, expr: ExprId) -> bool {
