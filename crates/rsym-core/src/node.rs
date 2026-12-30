@@ -1,5 +1,7 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
+use crate::error::ArenaError;
+
 /// Compact 4-byte handle into [`Arena`](crate::Arena).
 ///
 /// Uses `NonZeroU32` so `Option<ExprId>` is also 4 bytes.
@@ -10,10 +12,11 @@ pub struct ExprId(NonZeroU32);
 
 impl ExprId {
     #[inline]
-    pub(crate) fn from_index(index: usize) -> Self {
-        let raw = u32::try_from(index + 1).expect("arena exceeded u32::MAX nodes");
-        // Safety: index + 1 is strictly >= 1 and fits in u32.
-        Self(unsafe { NonZeroU32::new_unchecked(raw) })
+    pub(crate) fn try_from_index(index: usize) -> Result<Self, ArenaError> {
+        let next = index.checked_add(1).ok_or(ArenaError::PoolOverflow)?;
+        let raw = u32::try_from(next).map_err(|_| ArenaError::PoolOverflow)?;
+        // Safety: next >= 1 and fits in u32.
+        Ok(Self(unsafe { NonZeroU32::new_unchecked(raw) }))
     }
 
     #[inline]
@@ -116,6 +119,9 @@ impl MathConst {
 }
 
 /// Statically dispatched unary functions (zero `dyn Function` overhead).
+///
+/// Note: `sqrt(x)` is intentionally NOT a `UnaryOp` — it always desugars to
+/// `Pow(x, Rational(1, 2))` so `sqrt(x) * sqrt(x) == x` and `sqrt(x) == x**(1/2)`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum UnaryOp {
@@ -124,7 +130,6 @@ pub enum UnaryOp {
     Tan,
     Exp,
     Log,
-    Sqrt,
     Abs,
     Sinh,
     Cosh,

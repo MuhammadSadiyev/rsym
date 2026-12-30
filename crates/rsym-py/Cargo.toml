@@ -13,6 +13,8 @@ extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 dashu-int = { workspace = true }
+dashu-ratio = { workspace = true }
 pyo3 = { workspace = true }
+rustc-hash = { workspace = true }
 rsym-core = { path = "../rsym-core" }
 rsym-polys = { path = "../rsym-polys" }

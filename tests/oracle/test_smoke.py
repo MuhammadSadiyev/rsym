@@ -102,6 +102,29 @@ def test_root_slots_released_on_drop(ctx):
     assert ctx.live_roots() == 0
 
 
+def test_no_mutex_deadlock_under_aggressive_gc(ctx):
+    old_thresh = gc.get_threshold()
+    gc.set_threshold(1, 1, 1)
+    try:
+        x = ctx.symbol("x")
+        y = ctx.symbol("y")
+        # Create cyclic garbage referencing live rsym.Expr handles in the same Context.
+        for _ in range(30):
+            a = [x + y]
+            a.append(a)
+            del a
+            expr = (x + 2 * y) ** 3
+            sp = expr.to_sympy(evaluate=False)
+            back = ctx.from_sympy(sp)
+            assert back == expr
+            gc.collect()
+        del x, y, expr, back
+        gc.collect()
+        assert ctx.live_roots() == 0
+    finally:
+        gc.set_threshold(*old_thresh)
+
+
 def test_rat_division_by_zero_and_i64_min(ctx):
     with pytest.raises(ZeroDivisionError):
         ctx.rat(1, 0)

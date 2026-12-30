@@ -4,6 +4,10 @@ pub mod arena;
 pub mod assumptions;
 pub mod error;
 pub mod node;
+pub mod num;
+pub mod ops;
+pub mod parser;
+pub mod printer;
 
 pub use arena::{Arena, SymbolData};
 pub use assumptions::{AssumptionBits, TriBool};

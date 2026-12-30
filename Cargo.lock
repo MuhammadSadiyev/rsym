@@ -219,9 +219,11 @@ name = "rsym-py"
 version = "0.1.0"
 dependencies = [
  "dashu-int",
+ "dashu-ratio",
  "pyo3",
  "rsym-core",
  "rsym-polys",
+ "rustc-hash",
 ]
 
 [[package]]
