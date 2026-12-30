@@ -1481,12 +1481,79 @@ impl Context {
         ))
     }
 
-    /// Complete univariate factorization returning a factored `Expr` matching `sympy.factor`.
+    /// Complete univariate/multivariate factorization returning a factored `Expr` matching `sympy.factor`.
     fn factor(&self, expr: &Expr) -> PyResult<Expr> {
         ensure_same_ctx(&self.inner, &expr.ctx)?;
         let mut guard = self.inner.lock_state();
         let root = guard.get_root(expr.slot);
         let res = rsym_polys::expr_factor(&mut guard.arena, root).map_err(map_poly_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    /// Univariate/multivariate polynomial LCM matching `sympy.lcm`.
+    fn lcm(&self, a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        let a_op = extract_py_operand(&self.inner, a)?;
+        let b_op = extract_py_operand(&self.inner, b)?;
+        let mut guard = self.inner.lock_state();
+        let aid = intern_operand(&mut guard, a_op).map_err(map_arena_err)?;
+        let bid = intern_operand(&mut guard, b_op).map_err(map_arena_err)?;
+        let res = rsym_polys::expr_lcm(&mut guard.arena, aid, bid).map_err(map_poly_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    /// Cancels common polynomial factors between numerator and denominator (`sympy.cancel`).
+    fn cancel(&self, expr: &Expr) -> PyResult<Expr> {
+        ensure_same_ctx(&self.inner, &expr.ctx)?;
+        let mut guard = self.inner.lock_state();
+        let root = guard.get_root(expr.slot);
+        let res = rsym_polys::expr_cancel(&mut guard.arena, root).map_err(map_poly_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    /// Combines rational terms over a common denominator (`sympy.together`).
+    fn together(&self, expr: &Expr) -> PyResult<Expr> {
+        ensure_same_ctx(&self.inner, &expr.ctx)?;
+        let mut guard = self.inner.lock_state();
+        let root = guard.get_root(expr.slot);
+        let res = rsym_polys::expr_together(&mut guard.arena, root).map_err(map_poly_err)?;
+        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    /// Univariate partial fraction decomposition over `QQ` (`sympy.apart`).
+    #[pyo3(signature = (expr, var = None))]
+    fn apart(&self, expr: &Expr, var: Option<&Expr>) -> PyResult<Expr> {
+        if let Some(v) = var {
+            ensure_same_ctx(&self.inner, &v.ctx)?;
+        }
+        ensure_same_ctx(&self.inner, &expr.ctx)?;
+        let mut guard = self.inner.lock_state();
+        let root = guard.get_root(expr.slot);
+        let vid = var.map(|v| guard.get_root(v.slot));
+        let res = rsym_polys::expr_apart(&mut guard.arena, root, vid).map_err(map_poly_err)?;
         let slot = guard.alloc_root(res, &self.inner.pending_frees);
         guard.maybe_safepoint_gc(&self.inner.pending_frees);
         drop(guard);
@@ -1650,6 +1717,28 @@ impl Expr {
             inner: Arc::clone(&self.ctx),
         }
         .factor(self)
+    }
+
+    fn cancel(&self) -> PyResult<Expr> {
+        Context {
+            inner: Arc::clone(&self.ctx),
+        }
+        .cancel(self)
+    }
+
+    fn together(&self) -> PyResult<Expr> {
+        Context {
+            inner: Arc::clone(&self.ctx),
+        }
+        .together(self)
+    }
+
+    #[pyo3(signature = (var = None))]
+    fn apart(&self, var: Option<&Expr>) -> PyResult<Expr> {
+        Context {
+            inner: Arc::clone(&self.ctx),
+        }
+        .apart(self, var)
     }
 
     fn __str__(&self) -> String {
@@ -2444,6 +2533,35 @@ fn factor_list(expr: &Expr) -> PyResult<(Expr, Vec<(Expr, u32)>)> {
 fn factor(expr: &Expr) -> PyResult<Expr> {
     expr.factor()
 }
+#[pyfunction]
+fn lcm(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    if let Ok(ae) = a.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&ae.borrow().ctx),
+        }
+        .lcm(a, b);
+    }
+    if let Ok(be) = b.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&be.borrow().ctx),
+        }
+        .lcm(a, b);
+    }
+    default_context().lcm(a, b)
+}
+#[pyfunction]
+fn cancel(expr: &Expr) -> PyResult<Expr> {
+    expr.cancel()
+}
+#[pyfunction]
+fn together(expr: &Expr) -> PyResult<Expr> {
+    expr.together()
+}
+#[pyfunction]
+#[pyo3(signature = (expr, var = None))]
+fn apart(expr: &Expr, var: Option<&Expr>) -> PyResult<Expr> {
+    expr.apart(var)
+}
 
 #[pyfunction]
 #[pyo3(signature = (expr, var, n = 1))]
@@ -2524,9 +2642,13 @@ fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(expand, m)?)?;
     m.add_function(wrap_pyfunction!(compile, m)?)?;
     m.add_function(wrap_pyfunction!(gcd, m)?)?;
+    m.add_function(wrap_pyfunction!(lcm, m)?)?;
     m.add_function(wrap_pyfunction!(sqf_list, m)?)?;
     m.add_function(wrap_pyfunction!(factor_list, m)?)?;
     m.add_function(wrap_pyfunction!(factor, m)?)?;
+    m.add_function(wrap_pyfunction!(cancel, m)?)?;
+    m.add_function(wrap_pyfunction!(together, m)?)?;
+    m.add_function(wrap_pyfunction!(apart, m)?)?;
     m.add_function(wrap_pyfunction!(py_poly, m)?)?;
     m.add_function(wrap_pyfunction!(expr_node_size, m)?)?;
     m.add_function(wrap_pyfunction!(expr_meta_size, m)?)?;

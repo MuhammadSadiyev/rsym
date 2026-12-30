@@ -486,6 +486,40 @@ impl MonomialStorage {
         }
     }
 
+    /// Copies the monomial at `idx` from `src` directly without unpacking/repacking.
+    #[inline]
+    pub fn push_from(&mut self, src: &MonomialStorage, idx: usize) {
+        match (self, src) {
+            (MonomialStorage::PackedU64_8(dst), MonomialStorage::PackedU64_8(s)) => {
+                dst.push(s[idx])
+            }
+            (MonomialStorage::PackedU64_16(dst), MonomialStorage::PackedU64_16(s)) => {
+                dst.push(s[idx])
+            }
+            (MonomialStorage::PackedU128_8(dst), MonomialStorage::PackedU128_8(s)) => {
+                dst.push(s[idx])
+            }
+            (MonomialStorage::PackedU128_16(dst), MonomialStorage::PackedU128_16(s)) => {
+                dst.push(s[idx])
+            }
+            (
+                MonomialStorage::Flat {
+                    stride: ds,
+                    data: dst,
+                },
+                MonomialStorage::Flat {
+                    stride: ss,
+                    data: s,
+                },
+            ) => {
+                debug_assert_eq!(*ds, *ss);
+                let start = idx * *ss;
+                dst.extend_from_slice(&s[start..start + *ss]);
+            }
+            _ => unreachable!("MonomialStorage::push_from packing mismatch"),
+        }
+    }
+
     pub fn max_total_deg(&self, nvars: usize, order: MonomialOrder) -> u64 {
         // O(1) zero-allocation fast path for degree-leading packed orders!
         if order != MonomialOrder::Lex {

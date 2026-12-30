@@ -125,11 +125,14 @@ def test_gcd_edge_cases_and_errors():
         g_sp = sp.gcd(a_sp, b_sp)
         assert sp.expand(g_r.to_sympy(evaluate=False) - g_sp) == 0, f"gcd mismatch for ({a_sp}, {b_sp}): {g_r} vs {g_sp}"
 
-    # Phase 2A rejects multivariate / non-commutative cleanly
+    # Phase 2B supports multivariate GCD/factor; non-commutative is still rejected cleanly
+    assert sp.expand((rx + ry).factor().to_sympy(evaluate=True) - (sx + sy)) == 0
+    assert sp.expand(ctx.gcd(rx + ry, rx).to_sympy(evaluate=True) - sp.Integer(1)) == 0
+    rA = ctx.symbol("A", commutative=False)
     with pytest.raises(ValueError):
-        (rx + ry).factor()
+        (rA + rx).factor()
     with pytest.raises(ValueError):
-        ctx.gcd(rx + ry, rx)
+        ctx.gcd(rA + rx, rx)
 
 
 _poly_zz = st.lists(st.integers(min_value=-6, max_value=6), min_size=1, max_size=5).filter(lambda cs: any(c != 0 for c in cs))

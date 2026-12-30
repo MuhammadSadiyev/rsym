@@ -13,15 +13,20 @@ pub mod dup;
 pub mod error;
 pub mod expand;
 pub mod monomial;
+pub mod multi;
 pub mod noncomm;
 pub mod poly_qq;
 pub mod poly_zz;
 
 pub use bridge::{expr_to_poly_qq, expr_to_poly_zz, poly_qq_to_expr, poly_zz_to_expr};
-pub use dup::{DupFp, DupQQ, DupZZ, expr_factor, expr_factor_list, expr_gcd, expr_sqf_list};
+pub use dup::{DupFp, DupQQ, DupZZ};
 pub use error::PolyError;
 pub use expand::expand;
 pub use monomial::{MonomialOrder, MonomialStorage, PackingKind};
+pub use multi::{
+    expr_apart, expr_cancel, expr_factor, expr_factor_list, expr_gcd, expr_lcm, expr_sqf_list,
+    expr_together,
+};
 pub use noncomm::NcPoly;
 pub use poly_qq::PolyQQ;
 pub use poly_zz::{CoeffStorageZZ, PolyZZ};
