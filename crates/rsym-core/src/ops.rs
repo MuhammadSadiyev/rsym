@@ -1261,6 +1261,187 @@ impl Arena {
 
         self.intern_pow_raw(base, exp)
     }
+
+    /// Direct canonical constructor for a unit commutative monomial `prod(base_i ** exp_i)`.
+    ///
+    /// Caller guarantees:
+    /// - All `base`s are distinct, commutative, non-number atoms (or canonical non-`Mul`/`Pow` bases),
+    /// - All `exp`s are non-zero finite integers/expressions (`exp != 0`).
+    ///
+    /// Zero intermediate `Mul(coeff, ...)` nodes, zero `FxHashMap`.
+    pub fn intern_unit_mul_comm(&mut self, mut factors: Vec<PowTerm>) -> Result<ExprId, ArenaError> {
+        self.intern_unit_mul_comm_slice(&mut factors)
+    }
+
+    /// Slice variant of [`Arena::intern_unit_mul_comm`] allowing callers to reuse a buffer.
+    pub fn intern_unit_mul_comm_slice(
+        &mut self,
+        factors: &mut [PowTerm],
+    ) -> Result<ExprId, ArenaError> {
+        match factors.len() {
+            0 => self.intern_int(1),
+            1 => {
+                let p = factors[0];
+                if num::is_exact_one(self, p.exp) {
+                    Ok(p.base)
+                } else {
+                    self.intern_pow_raw(p.base, p.exp)
+                }
+            }
+            _ => {
+                factors.sort_unstable_by_key(|p| p.base);
+                let pow_mark = self.scratch_pow.len();
+                let args_mark = self.scratch_args.len();
+                let one = self.intern_int(1)?;
+                self.scratch_pow.extend_from_slice(factors);
+                self.intern_mul_from_scratch(one, pow_mark, args_mark)
+            }
+        }
+    }
+
+    /// Direct canonical constructor for an `Add` node from already-distinct
+    /// `(unit_term, nonzero_finite_num_coeff)` pairs (e.g. from `Poly` or `NcPoly`).
+    ///
+    /// Zero intermediate `Mul(coeff, term)` nodes and zero `FxHashMap` overhead!
+    pub fn intern_add_direct(
+        &mut self,
+        mut const_coeff: ExprId,
+        mut terms: Vec<AddTerm>,
+    ) -> Result<ExprId, ArenaError> {
+        if terms.is_empty() {
+            return Ok(const_coeff);
+        }
+        if num::is_float_zero(self, const_coeff) {
+            const_coeff = self.intern_int(0)?;
+        }
+        if num::is_exact_zero(self, const_coeff) && terms.len() == 1 {
+            let t = terms[0];
+            return if num::is_exact_one(self, t.coeff) {
+                Ok(t.term)
+            } else {
+                self.mul(t.coeff, t.term)
+            };
+        }
+        terms.sort_unstable_by_key(|t| t.term);
+        let mark = self.scratch_add.len();
+        self.scratch_add.extend_from_slice(&terms);
+        self.intern_add_from_scratch(const_coeff, mark)
+    }
+
+    /// Combines weighted `(term, num_coeff)` pairs into a canonical `Add` without creating
+    /// throwaway `Mul(coeff, term)` nodes or temporary `FxHashMap`/`Vec` allocations in the
+    /// fast path (reusing `self.scratch_add` directly).
+    pub fn add_weighted_pairs(
+        &mut self,
+        mut const_coeff: ExprId,
+        pairs: &[(ExprId, ExprId)],
+    ) -> Result<ExprId, ArenaError> {
+        if pairs.is_empty() {
+            return Ok(const_coeff);
+        }
+
+        let mark = self.scratch_add.len();
+        let mut needs_fallback = false;
+        self.scratch_add.reserve(pairs.len());
+
+        for &(term, c) in pairs {
+            if !num::is_number(self, c) {
+                needs_fallback = true;
+                break;
+            }
+            if num::is_any_zero(self, c) {
+                continue;
+            }
+            if num::is_number(self, term)
+                || matches!(
+                    self.node(term),
+                    ExprNode::Add { .. }
+                        | ExprNode::Const(
+                            MathConst::Inf | MathConst::NegInf | MathConst::Zoo | MathConst::NaN
+                        )
+                )
+                || matches!(
+                    self.node(term),
+                    ExprNode::Mul { coeff: mc, .. } if !num::is_exact_one(self, *mc)
+                )
+            {
+                needs_fallback = true;
+                break;
+            }
+            self.scratch_add.push(AddTerm { term, coeff: c });
+        }
+
+        if needs_fallback {
+            self.scratch_add.truncate(mark);
+            let mut flat = Vec::with_capacity(pairs.len() + 1);
+            if !num::is_exact_zero(self, const_coeff) {
+                flat.push(const_coeff);
+            }
+            for &(term, c) in pairs {
+                if num::is_exact_one(self, c) {
+                    flat.push(term);
+                } else {
+                    flat.push(self.mul(c, term)?);
+                }
+            }
+            return self.add_many(&flat);
+        }
+
+        if self.scratch_add.len() == mark {
+            return Ok(const_coeff);
+        }
+
+        // Sort and combine duplicate terms in-place inside `self.scratch_add[mark..]`.
+        self.scratch_add[mark..].sort_unstable_by_key(|t| t.term);
+        let end = self.scratch_add.len();
+        let mut write = mark;
+        let mut read = mark;
+        while read < end {
+            let term = self.scratch_add[read].term;
+            let mut coeff = self.scratch_add[read].coeff;
+            read += 1;
+            while read < end && self.scratch_add[read].term == term {
+                let c2 = self.scratch_add[read].coeff;
+                coeff = match num::num_add(self, coeff, c2) {
+                    Ok(sum) => sum,
+                    Err(e) => {
+                        self.scratch_add.truncate(mark);
+                        return Err(e);
+                    }
+                };
+                read += 1;
+            }
+            if !num::is_any_zero(self, coeff) {
+                self.scratch_add[write] = AddTerm { term, coeff };
+                write += 1;
+            }
+        }
+        self.scratch_add.truncate(write);
+
+        let surviving = write - mark;
+        if surviving == 0 {
+            return Ok(const_coeff);
+        }
+        if num::is_float_zero(self, const_coeff) {
+            const_coeff = match self.intern_int(0) {
+                Ok(z) => z,
+                Err(e) => {
+                    self.scratch_add.truncate(mark);
+                    return Err(e);
+                }
+            };
+        }
+        if num::is_exact_zero(self, const_coeff) && surviving == 1 {
+            let t = self.scratch_add[mark];
+            self.scratch_add.truncate(mark);
+            return if num::is_exact_one(self, t.coeff) {
+                Ok(t.term)
+            } else {
+                self.mul(t.coeff, t.term)
+            };
+        }
+        self.intern_add_from_scratch(const_coeff, mark)
+    }
 }
 
 #[cfg(test)]

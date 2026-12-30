@@ -211,7 +211,11 @@ dependencies = [
 name = "rsym-polys"
 version = "0.1.0"
 dependencies = [
+ "dashu-int",
+ "dashu-ratio",
+ "hashbrown",
  "rsym-core",
+ "rustc-hash",
 ]
 
 [[package]]

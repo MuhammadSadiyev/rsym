@@ -4,4 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+dashu-int.workspace = true
+dashu-ratio.workspace = true
+hashbrown.workspace = true
 rsym-core = { path = "../rsym-core" }
+rustc-hash.workspace = true

@@ -1124,6 +1124,62 @@ impl Context {
         })
     }
 
+    /// Constructs a sparse multivariate polynomial (`ZZ` or `QQ`) over explicit generators.
+    #[pyo3(signature = (expr, gens, domain = "ZZ", order = "grevlex"))]
+    fn poly(
+        &self,
+        expr: &Expr,
+        gens: &Bound<'_, PyAny>,
+        domain: &str,
+        order: &str,
+    ) -> PyResult<Poly> {
+        ensure_same_ctx(&self.inner, &expr.ctx)?;
+        let ord = rsym_polys::MonomialOrder::parse(order).ok_or_else(|| {
+            PyValueError::new_err(format!("unknown monomial order '{order}' (expected lex|grlex|grevlex)"))
+        })?;
+        let mut gen_slots_in = Vec::new();
+        for item in gens.try_iter()? {
+            let g_obj = item?;
+            let g_expr = g_obj.cast::<Expr>().map_err(|_| {
+                PyTypeError::new_err("generators must be rsym.Expr instances")
+            })?;
+            let gref = g_expr.borrow();
+            ensure_same_ctx(&self.inner, &gref.ctx)?;
+            gen_slots_in.push(gref.slot);
+        }
+
+        let mut guard = self.inner.lock_state();
+        let root = guard.get_root(expr.slot);
+        let gen_ids: Vec<ExprId> = gen_slots_in.iter().map(|&s| guard.get_root(s)).collect();
+        let inner = match domain {
+            "ZZ" | "zz" => {
+                let p = rsym_polys::expr_to_poly_zz(&guard.arena, root, &gen_ids, ord)
+                    .map_err(map_poly_err)?;
+                PolyInner::ZZ(p)
+            }
+            "QQ" | "qq" => {
+                let p = rsym_polys::expr_to_poly_qq(&guard.arena, root, &gen_ids, ord)
+                    .map_err(map_poly_err)?;
+                PolyInner::QQ(p)
+            }
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown domain '{domain}' (expected ZZ|QQ)"
+                )));
+            }
+        };
+        let mut owned_slots = Vec::with_capacity(gen_ids.len());
+        for gid in gen_ids {
+            owned_slots.push(guard.alloc_root(gid, &self.inner.pending_frees));
+        }
+        drop(guard);
+        Ok(Poly {
+            ctx: Arc::clone(&self.inner),
+            gen_slots: owned_slots,
+            inner,
+        })
+    }
+
     #[pyo3(name = "Derivative", signature = (expr, *vars))]
     fn derivative(&self, expr: &Bound<'_, PyAny>, vars: &Bound<'_, PyTuple>) -> PyResult<Expr> {
         let e_op = extract_py_operand(&self.inner, expr)?;
@@ -1370,6 +1426,20 @@ impl Expr {
         let root = guard.get_root(self.slot);
         let vid = intern_operand(&mut guard, v_op).map_err(map_arena_err)?;
         let res = guard.arena.diff_n(root, vid, n).map_err(map_arena_err)?;
+        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.ctx),
+            slot,
+        })
+    }
+
+    /// Expands products and integer powers, routing commutative exact subtrees through
+    /// `rsym-polys` (`PolyZZ`/`PolyQQ`) and non-commutative subtrees through `NcPoly`.
+    fn expand(&self) -> PyResult<Expr> {
+        let mut guard = self.ctx.lock_state();
+        let root = guard.get_root(self.slot);
+        let res = rsym_polys::expand(&mut guard.arena, root).map_err(map_arena_err)?;
         let slot = guard.alloc_root(res, &self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
@@ -1719,10 +1789,267 @@ fn py_max(args: &Bound<'_, PyTuple>) -> PyResult<Expr> {
 fn py_derivative(expr: &Bound<'_, PyAny>, vars: &Bound<'_, PyTuple>) -> PyResult<Expr> {
     default_context().derivative(expr, vars)
 }
+fn map_poly_err(err: rsym_polys::PolyError) -> PyErr {
+    match err {
+        rsym_polys::PolyError::DivisionByZero => {
+            PyZeroDivisionError::new_err("polynomial division by zero")
+        }
+        rsym_polys::PolyError::DomainError(msg) => PyValueError::new_err(msg),
+        rsym_polys::PolyError::Arena(e) => map_arena_err(e),
+    }
+}
+
+#[derive(Clone)]
+enum PolyInner {
+    ZZ(rsym_polys::PolyZZ),
+    QQ(rsym_polys::PolyQQ),
+}
+
+/// Sparse multivariate polynomial over `ZZ` or `QQ` with bit-packed monomials.
+#[pyclass]
+pub struct Poly {
+    ctx: Arc<SharedContext>,
+    gen_slots: Vec<u32>,
+    inner: PolyInner,
+}
+
+impl Drop for Poly {
+    fn drop(&mut self) {
+        for &slot in &self.gen_slots {
+            self.ctx.enqueue_free(slot);
+        }
+    }
+}
+
+impl Poly {
+    fn clone_gen_slots(&self) -> Vec<u32> {
+        let mut guard = self.ctx.lock_state();
+        let ids: Vec<ExprId> = self.gen_slots.iter().map(|&s| guard.get_root(s)).collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(guard.alloc_root(id, &self.ctx.pending_frees));
+        }
+        out
+    }
+
+    fn check_compat(&self, other: &Poly) -> PyResult<()> {
+        ensure_same_ctx(&self.ctx, &other.ctx)?;
+        let guard = self.ctx.lock_state();
+        let g1: Vec<ExprId> = self.gen_slots.iter().map(|&s| guard.get_root(s)).collect();
+        let g2: Vec<ExprId> = other.gen_slots.iter().map(|&s| guard.get_root(s)).collect();
+        drop(guard);
+        if g1 != g2 {
+            return Err(PyValueError::new_err(
+                "polynomials must share identical generator lists",
+            ));
+        }
+        match (&self.inner, &other.inner) {
+            (PolyInner::ZZ(a), PolyInner::ZZ(b)) if a.order == b.order => Ok(()),
+            (PolyInner::QQ(a), PolyInner::QQ(b)) if a.order() == b.order() => Ok(()),
+            _ => Err(PyValueError::new_err(
+                "polynomials must share the same domain and monomial order",
+            )),
+        }
+    }
+}
+
+#[pymethods]
+impl Poly {
+    fn num_terms(&self) -> usize {
+        match &self.inner {
+            PolyInner::ZZ(p) => p.len(),
+            PolyInner::QQ(p) => p.len(),
+        }
+    }
+
+    fn storage_kind(&self) -> &'static str {
+        match &self.inner {
+            PolyInner::ZZ(p) => p.storage_kind(),
+            PolyInner::QQ(p) => p.storage_kind(),
+        }
+    }
+
+    fn coeff_kind(&self) -> &'static str {
+        match &self.inner {
+            PolyInner::ZZ(p) => p.coeff_kind(),
+            PolyInner::QQ(p) => p.coeff_kind(),
+        }
+    }
+
+    fn domain(&self) -> &'static str {
+        match &self.inner {
+            PolyInner::ZZ(_) => "ZZ",
+            PolyInner::QQ(_) => "QQ",
+        }
+    }
+
+    fn order(&self) -> &'static str {
+        match &self.inner {
+            PolyInner::ZZ(p) => p.order.as_str(),
+            PolyInner::QQ(p) => p.order().as_str(),
+        }
+    }
+
+    fn as_expr(&self) -> PyResult<Expr> {
+        let mut guard = self.ctx.lock_state();
+        let gen_ids: Vec<ExprId> = self.gen_slots.iter().map(|&s| guard.get_root(s)).collect();
+        let id = match &self.inner {
+            PolyInner::ZZ(p) => {
+                rsym_polys::poly_zz_to_expr(&mut guard.arena, p, &gen_ids).map_err(map_arena_err)?
+            }
+            PolyInner::QQ(p) => {
+                rsym_polys::poly_qq_to_expr(&mut guard.arena, p, &gen_ids).map_err(map_arena_err)?
+            }
+        };
+        let slot = guard.alloc_root(id, &self.ctx.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.ctx),
+            slot,
+        })
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Ok(op) = other.cast::<Poly>() else {
+            return Ok(false);
+        };
+        let oref = op.borrow();
+        if !Arc::ptr_eq(&self.ctx, &oref.ctx) {
+            return Ok(false);
+        }
+        Ok(match (&self.inner, &oref.inner) {
+            (PolyInner::ZZ(a), PolyInner::ZZ(b)) => a == b,
+            (PolyInner::QQ(a), PolyInner::QQ(b)) => a == b,
+            _ => false,
+        })
+    }
+
+    fn __add__(&self, other: &Poly) -> PyResult<Poly> {
+        self.check_compat(other)?;
+        let inner = match (&self.inner, &other.inner) {
+            (PolyInner::ZZ(a), PolyInner::ZZ(b)) => PolyInner::ZZ(a.add(b)),
+            (PolyInner::QQ(a), PolyInner::QQ(b)) => PolyInner::QQ(a.add(b)),
+            _ => unreachable!(),
+        };
+        Ok(Poly {
+            ctx: Arc::clone(&self.ctx),
+            gen_slots: self.clone_gen_slots(),
+            inner,
+        })
+    }
+
+    fn __sub__(&self, other: &Poly) -> PyResult<Poly> {
+        self.check_compat(other)?;
+        let inner = match (&self.inner, &other.inner) {
+            (PolyInner::ZZ(a), PolyInner::ZZ(b)) => PolyInner::ZZ(a.sub(b)),
+            (PolyInner::QQ(a), PolyInner::QQ(b)) => PolyInner::QQ(a.sub(b)),
+            _ => unreachable!(),
+        };
+        Ok(Poly {
+            ctx: Arc::clone(&self.ctx),
+            gen_slots: self.clone_gen_slots(),
+            inner,
+        })
+    }
+
+    fn __mul__(&self, other: &Poly) -> PyResult<Poly> {
+        self.check_compat(other)?;
+        let inner = match (&self.inner, &other.inner) {
+            (PolyInner::ZZ(a), PolyInner::ZZ(b)) => PolyInner::ZZ(a.mul(b)),
+            (PolyInner::QQ(a), PolyInner::QQ(b)) => PolyInner::QQ(a.mul(b)),
+            _ => unreachable!(),
+        };
+        Ok(Poly {
+            ctx: Arc::clone(&self.ctx),
+            gen_slots: self.clone_gen_slots(),
+            inner,
+        })
+    }
+
+    fn __pow__(&self, exp: u32, modulo: Option<&Bound<'_, PyAny>>) -> PyResult<Poly> {
+        if modulo.is_some() {
+            return Err(PyTypeError::new_err("3-arg pow() not supported for Poly"));
+        }
+        let inner = match &self.inner {
+            PolyInner::ZZ(a) => PolyInner::ZZ(a.pow(exp)),
+            PolyInner::QQ(a) => PolyInner::QQ(a.pow(exp)),
+        };
+        Ok(Poly {
+            ctx: Arc::clone(&self.ctx),
+            gen_slots: self.clone_gen_slots(),
+            inner,
+        })
+    }
+
+    fn div_rem(&self, divisor: &Poly) -> PyResult<(Poly, Poly)> {
+        self.check_compat(divisor)?;
+        let (q, r) = match (&self.inner, &divisor.inner) {
+            (PolyInner::ZZ(a), PolyInner::ZZ(b)) => {
+                let (q, r) = a.div_rem(b).map_err(map_poly_err)?;
+                (PolyInner::ZZ(q), PolyInner::ZZ(r))
+            }
+            (PolyInner::QQ(a), PolyInner::QQ(b)) => {
+                let (q, r) = a.div_rem(b).map_err(map_poly_err)?;
+                (PolyInner::QQ(q), PolyInner::QQ(r))
+            }
+            _ => unreachable!(),
+        };
+        Ok((
+            Poly {
+                ctx: Arc::clone(&self.ctx),
+                gen_slots: self.clone_gen_slots(),
+                inner: q,
+            },
+            Poly {
+                ctx: Arc::clone(&self.ctx),
+                gen_slots: self.clone_gen_slots(),
+                inner: r,
+            },
+        ))
+    }
+
+    fn try_div_exact(&self, divisor: &Poly) -> PyResult<Option<Poly>> {
+        self.check_compat(divisor)?;
+        let res = match (&self.inner, &divisor.inner) {
+            (PolyInner::ZZ(a), PolyInner::ZZ(b)) => a
+                .try_div_exact(b)
+                .map_err(map_poly_err)?
+                .map(PolyInner::ZZ),
+            (PolyInner::QQ(a), PolyInner::QQ(b)) => a
+                .try_div_exact(b)
+                .map_err(map_poly_err)?
+                .map(PolyInner::QQ),
+            _ => unreachable!(),
+        };
+        Ok(res.map(|inner| Poly {
+            ctx: Arc::clone(&self.ctx),
+            gen_slots: self.clone_gen_slots(),
+            inner,
+        }))
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (expr, var, n = 1))]
 fn diff(expr: &Expr, var: &Bound<'_, PyAny>, n: usize) -> PyResult<Expr> {
     expr.diff(var, n)
+}
+#[pyfunction]
+fn expand(expr: &Expr) -> PyResult<Expr> {
+    expr.expand()
+}
+#[pyfunction]
+#[pyo3(name = "Poly", signature = (expr, gens, domain = "ZZ", order = "grevlex"))]
+fn py_poly(
+    expr: &Expr,
+    gens: &Bound<'_, PyAny>,
+    domain: &str,
+    order: &str,
+) -> PyResult<Poly> {
+    Context {
+        inner: Arc::clone(&expr.ctx),
+    }
+    .poly(expr, gens, domain, order)
 }
 
 #[pyfunction]
@@ -1750,6 +2077,7 @@ fn build_target() -> &'static str {
 fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Context>()?;
     m.add_class::<Expr>()?;
+    m.add_class::<Poly>()?;
     m.add_function(wrap_pyfunction!(default_context, m)?)?;
     m.add_function(wrap_pyfunction!(py_symbol, m)?)?;
     m.add_function(wrap_pyfunction!(symbols, m)?)?;
@@ -1776,6 +2104,8 @@ fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_max, m)?)?;
     m.add_function(wrap_pyfunction!(py_derivative, m)?)?;
     m.add_function(wrap_pyfunction!(diff, m)?)?;
+    m.add_function(wrap_pyfunction!(expand, m)?)?;
+    m.add_function(wrap_pyfunction!(py_poly, m)?)?;
     m.add_function(wrap_pyfunction!(expr_node_size, m)?)?;
     m.add_function(wrap_pyfunction!(expr_meta_size, m)?)?;
     m.add_function(wrap_pyfunction!(build_target, m)?)?;
