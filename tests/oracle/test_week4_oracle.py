@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import sys
 from ctypes import wintypes
 
 import numpy as np
@@ -89,6 +90,75 @@ def test_compiled_expr_matches_sympy_numpy():
 
     out_empty = compiled.eval_batch([np.array([], dtype=np.float64), np.array([], dtype=np.float64)])
     assert out_empty.shape == (0,)
+
+
+def test_eval_batch_array_interface_safety_fallbacks():
+    """Verify every UB guard in `try_array_interface_f64` falls back cleanly."""
+    ctx = rsym.Context()
+    x, y = ctx.symbol("x"), ctx.symbol("y")
+    vm = (ctx.sin(x) + 2.0 * y).compile([x, y])
+
+    xs = np.linspace(-1.0, 1.0, 64, dtype=np.float64)
+    ys = np.linspace(0.5, 2.5, 64, dtype=np.float64)
+    ref = np.sin(xs) + 2.0 * ys
+
+    # 1. Empty arrays (len == 0) must never pass null/dangling pointers to from_raw_parts.
+    empty = np.array([], dtype=np.float64)
+    out_empty = vm.eval_batch([empty, empty], parallel=False)
+    assert out_empty.shape == (0,) and out_empty.dtype == np.float64
+
+    # 2. Unaligned buffer (offset=1 byte -> ptr % 8 != 0) must fall back cleanly.
+    xs_unaligned = np.frombuffer(b"x" + xs.tobytes(), dtype=np.float64, offset=1)
+    ys_unaligned = np.frombuffer(b"y" + ys.tobytes(), dtype=np.float64, offset=1)
+    assert xs_unaligned.__array_interface__["data"][0] % 8 != 0
+    assert ys_unaligned.__array_interface__["data"][0] % 8 != 0
+    out_unaligned = vm.eval_batch([xs_unaligned, ys_unaligned], parallel=True)
+    assert np.allclose(out_unaligned, ref, atol=1e-12, rtol=1e-12)
+
+    # 3. Non-native endian (>f8 on LE, <f8 on BE) must fall back cleanly.
+    non_native = ">f8" if sys.byteorder == "little" else "<f8"
+    xs_swap = xs.astype(non_native)
+    ys_swap = ys.astype(non_native)
+    out_swap = vm.eval_batch([xs_swap, ys_swap], parallel=False)
+    assert np.allclose(out_swap, ref, atol=1e-12, rtol=1e-12)
+
+    # 4. Negative stride and zero stride (broadcast) must fall back cleanly.
+    out_rev = vm.eval_batch([xs[::-1], ys[::-1]], parallel=True)
+    assert np.allclose(out_rev, ref[::-1], atol=1e-12, rtol=1e-12)
+
+    y_zero_stride = np.broadcast_to(np.array([1.25], dtype=np.float64), (64,))
+    assert y_zero_stride.strides == (0,)
+    out_bcast = vm.eval_batch([xs, y_zero_stride], parallel=False)
+    assert np.allclose(out_bcast, np.sin(xs) + 2.5, atol=1e-12, rtol=1e-12)
+
+    # 5. Masked arrays: both np.ma.array and a sentinel wrapper with an unmapped pointer.
+    ma_x = np.ma.array(xs, mask=np.zeros(64, dtype=bool))
+    ma_y = np.ma.array(ys, mask=np.zeros(64, dtype=bool))
+    out_ma = vm.eval_batch([ma_x, ma_y], parallel=False)
+    assert np.allclose(out_ma, ref, atol=1e-12, rtol=1e-12)
+
+    class MaskedSentinel:
+        """Exposes an invalid `data` pointer together with a non-None `mask`."""
+
+        def __init__(self, backing: np.ndarray) -> None:
+            self._backing = backing
+
+        @property
+        def __array_interface__(self) -> dict:
+            return {
+                "shape": self._backing.shape,
+                "typestr": "<f8" if sys.byteorder == "little" else ">f8",
+                "strides": (8,),
+                "data": (0xDEADBEE8, True),
+                "mask": True,
+                "version": 3,
+            }
+
+        def __array__(self, dtype=None, copy=None):
+            return np.asarray(self._backing, dtype=dtype)
+
+    out_sentinel = vm.eval_batch([MaskedSentinel(xs), MaskedSentinel(ys)], parallel=False)
+    assert np.allclose(out_sentinel, ref, atol=1e-12, rtol=1e-12)
 
 
 def test_compiled_expr_200_op_dag_register_reuse_and_errors():

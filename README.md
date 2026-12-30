@@ -94,15 +94,31 @@ assert_eq!(deriv.to_string(), "3*(x + 1)**2");
 
 All benchmarks construct a fresh `rsym.Context()` per iteration, clear SymPy's `@cacheit`, and verify mathematical correctness against SymPy 1.14 / `mpmath` / NumPy.
 
-### Core & Real-World Summary
+### Phase 1 Unified Suite ([`benches/bench_all.py`](benches/bench_all.py), single uncontended run — 18/18 PASS)
+
+Environment: Python 3.12.16, SymPy 1.14.0, SymEngine 0.16.0, NumPy 2.6.0, `gnu` target (`sizeof(ExprNode)=24 B`, `sizeof(ExprMeta)=16 B`).
+
+| Benchmark | `rsym` | Speedup / Reference | Status |
+|---|---:|---:|:---:|
+| B1 `parse_large` (41 KB) | 1.17 ms (33.6 MB/s) | **328.6× SE / 27,074× SP** | PASS |
+| B2a `expand_poly` `(x+y+z+1)^20` | 1.42 ms | **6.66× SE / 725× SP** | PASS |
+| B2b `expand_poly` `(x+y+z+w+1)^15` | 2.04 ms | **10.42× SE / 1,092× SP** | PASS |
+| B3 `expand_noncomm` `(A+B+C)^8` | 12.47 ms | **251× SP** (SE comm-only) | PASS |
+| B4 `diff_dag` `n=15` | 0.107 ms | **1.10× SE / SP TIMEOUT** | PASS |
+| B4 `diff_dag` `n=50` | 0.340 ms | **2.52× SE / SP TIMEOUT** | PASS |
+| B4 `diff_dag` `n=200` | 1.338 ms | **2.47× SE / SP TIMEOUT** | PASS |
+| B5a `subs_large` numeric | 2.64 ms | **2.49× SE / 912× SP** | PASS |
+| B5b `subs_large` symbolic | 20.68 ms | **1.68× SE / 302× SP** | PASS |
+| B6-ZZ `mul` / `try_div_exact` (4-var) | 0.22 / 0.94 ms | **119.1× / 96.7× SP** (target ≥50×) | PASS |
+| B6-QQ `mul` / `try_div_exact` (4-var) | 0.28 / 1.23 ms | **367.4× / 76.7× SP** (target ≥50×) | PASS |
+| B7a `eval_batch` libm (`10^6` pts, 1T / 12T) | 511.5 / 168.5 ms (3.04×) | 1T: **2.20× NP / 1.12× SE-llvm**; 12T: **6.7× NP / 3.4× SE-llvm** | PASS |
+| B7b `eval_batch` pure-arith SIMD (`10^6` pts, 1T / 12T) | 37.1 / 6.3 ms (5.88×) | 1T: **11.11× NP / 8.11× SE-llvm**; 12T: **65.3× NP / 47.7× SE-llvm** | PASS |
+| B8 RSS `(x+y+z+w+1)^15` & GC-200 | +0.83 MB / GC +0.00 MB (`dnodes=0`) | SP +5.62 MB | PASS |
+
+### Phase 2C–4C Summary (recorded per phase)
 
 | Phase | Workload | `rsym` | Competitor | Speedup |
 |---|---|---:|---:|---:|
-| Phase 1 | B1 Parse (41 KB) | 97.9 MB/s | — | — |
-| Phase 1 | B2a / B2b `expand_poly` | 0.406 / 0.770 ms | SymEngine / SymPy | **5.28×–7.94× SE / 677×–827× SP** |
-| Phase 1 | B6-ZZ `mul` / `try_div_exact` (4-var) | 0.067 / 0.356 ms | SymPy `Poly` | **122.0× / 86.0×** |
-| Phase 1 | B6-QQ `mul` / `try_div_exact` (4-var) | 0.065 / 0.363 ms | SymPy `Poly` | **420.7× / 80.4×** |
-| Phase 1 | B7b pure arithmetic DAG (`10^6` pts, 1T / 12T) | 28.98 / 6.43 ms | NumPy (`402.63 ms`) | **13.89× / 62.6×** |
 | Phase 2C | `Cyclic-5` reduced Gröbner (`grevlex`) | — | SymPy `sp.groebner` | **307.9×** |
 | Phase 2C | `Noon-3` / `Katsura-5` (`grevlex`) | — | SymPy `sp.groebner` | **124.7× / 89.3×** |
 | Phase 3A | `6-DOF` Jacobian | — | SymPy `sp.Matrix` | **476×** |
@@ -176,5 +192,7 @@ RSYM_FUZZ_EXAMPLES=1000 pytest tests/oracle -q
 ```
 
 ## License
+
+Repository: <https://github.com/MuhammadSadiyev/rsym>
 
 Dual-licensed under `MIT OR Apache-2.0`.

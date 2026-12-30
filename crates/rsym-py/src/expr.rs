@@ -780,65 +780,84 @@ impl CompiledExpr {
             len: usize,
         }
 
-        fn try_array_interface_f64(
-            obj: &Bound<'_, PyAny>,
-        ) -> PyResult<Option<(usize, usize, bool)>> {
+        enum ArrayIface {
+            ZeroCopy(usize, usize, bool),
+            Masked,
+            Fallback,
+        }
+
+        fn try_array_interface_f64(obj: &Bound<'_, PyAny>) -> PyResult<ArrayIface> {
             let Ok(iface_any) = obj.getattr("__array_interface__") else {
-                return Ok(None);
+                return Ok(ArrayIface::Fallback);
             };
             let Ok(iface) = iface_any.cast::<PyDict>() else {
-                return Ok(None);
+                return Ok(ArrayIface::Fallback);
             };
+            // Reject masked arrays unconditionally before inspecting data pointers.
+            if let Some(mask_obj) = iface.get_item("mask")?
+                && !mask_obj.is_none()
+            {
+                return Ok(ArrayIface::Masked);
+            }
             let Some(shape_obj) = iface.get_item("shape")? else {
-                return Ok(None);
+                return Ok(ArrayIface::Fallback);
             };
-            let shape: Vec<usize> = shape_obj.extract()?;
+            let Ok(shape) = shape_obj.extract::<Vec<usize>>() else {
+                return Ok(ArrayIface::Fallback);
+            };
             if shape.len() != 1 {
                 return Err(PyValueError::new_err(
                     "eval_batch input arrays must be 1-dimensional",
                 ));
             }
             let len = shape[0];
+            if len > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+                return Ok(ArrayIface::Fallback);
+            }
 
             let Some(typestr_obj) = iface.get_item("typestr")? else {
-                return Ok(None);
+                return Ok(ArrayIface::Fallback);
             };
-            let typestr: String = typestr_obj.extract()?;
+            let Ok(typestr) = typestr_obj.extract::<String>() else {
+                return Ok(ArrayIface::Fallback);
+            };
             let is_native_f64 = if cfg!(target_endian = "little") {
                 matches!(typestr.as_str(), "<f8" | "=f8")
             } else {
                 matches!(typestr.as_str(), ">f8" | "=f8")
             };
             if !is_native_f64 {
-                return Ok(None);
+                return Ok(ArrayIface::Fallback);
             }
 
             if let Some(strides_obj) = iface.get_item("strides")?
                 && !strides_obj.is_none()
             {
-                let strides: Vec<isize> = strides_obj.extract()?;
-                if len > 1 && strides != [std::mem::size_of::<f64>() as isize] {
-                    return Ok(None);
+                let Ok(strides) = strides_obj.extract::<Vec<isize>>() else {
+                    return Ok(ArrayIface::Fallback);
+                };
+                if strides != [std::mem::size_of::<f64>() as isize] {
+                    return Ok(ArrayIface::Fallback);
                 }
             }
 
             let Some(data_obj) = iface.get_item("data")? else {
-                return Ok(None);
+                return Ok(ArrayIface::Fallback);
             };
             let Ok((ptr, readonly)) = data_obj.extract::<(usize, bool)>() else {
-                return Ok(None);
+                return Ok(ArrayIface::Fallback);
             };
             if len == 0 {
-                return Ok(Some((
+                return Ok(ArrayIface::ZeroCopy(
                     std::ptr::NonNull::<f64>::dangling().as_ptr() as usize,
                     0,
                     readonly,
-                )));
+                ));
             }
             if ptr == 0 || !ptr.is_multiple_of(std::mem::align_of::<f64>()) {
-                return Ok(None);
+                return Ok(ArrayIface::Fallback);
             }
-            Ok(Some((ptr, len, readonly)))
+            Ok(ArrayIface::ZeroCopy(ptr, len, readonly))
         }
 
         let mut holds: Vec<InputHold> = Vec::with_capacity(items.len());
@@ -846,34 +865,57 @@ impl CompiledExpr {
         let mut expected_len: Option<usize> = None;
 
         for item in items {
-            let hold = if let Some((ptr, len, _)) = try_array_interface_f64(&item)? {
-                InputHold {
+            let hold = match try_array_interface_f64(&item)? {
+                ArrayIface::ZeroCopy(ptr, len, _) => InputHold {
                     _owner: item.unbind(),
                     ptr,
                     len,
-                }
-            } else {
-                let np = match np_mod.as_ref() {
-                    Some(m) => m,
-                    None => {
-                        let m = py.import("numpy")?;
-                        np_mod = Some(m);
-                        np_mod.as_ref().unwrap()
+                },
+                iface => {
+                    // For masked objects exposing `__array__`, materialize via `__array__` first
+                    // so NumPy itself does not dereference a masked `__array_interface__["data"]`.
+                    let src = if matches!(iface, ArrayIface::Masked) && item.hasattr("__array__")? {
+                        item.call_method0("__array__")?
+                    } else {
+                        item
+                    };
+                    let np = match np_mod.as_ref() {
+                        Some(m) => m,
+                        None => {
+                            let m = py.import("numpy")?;
+                            np_mod = Some(m);
+                            np_mod.as_ref().unwrap()
+                        }
+                    };
+                    let dtype_f64 = np.getattr("float64")?;
+                    let kwargs = PyDict::new(py);
+                    kwargs.set_item("dtype", dtype_f64)?;
+                    let cont = np.call_method("ascontiguousarray", (&src,), Some(&kwargs))?;
+                    let (cont, ptr, len) = match try_array_interface_f64(&cont)? {
+                        ArrayIface::ZeroCopy(ptr, len, _) => (cont, ptr, len),
+                        _ => {
+                            // `np.ascontiguousarray` keeps unaligned or masked C-contiguous arrays
+                            // in place; force a fresh aligned, unmasked, native-endian copy.
+                            let copy_kwargs = PyDict::new(py);
+                            copy_kwargs.set_item("dtype", np.getattr("float64")?)?;
+                            copy_kwargs.set_item("copy", true)?;
+                            copy_kwargs.set_item("order", "C")?;
+                            let copied = np.call_method("array", (&src,), Some(&copy_kwargs))?;
+                            match try_array_interface_f64(&copied)? {
+                                ArrayIface::ZeroCopy(ptr, len, _) => (copied, ptr, len),
+                                _ => {
+                                    return Err(PyValueError::new_err(
+                                        "failed to convert eval_batch input to contiguous 1D float64 array",
+                                    ));
+                                }
+                            }
+                        }
+                    };
+                    InputHold {
+                        _owner: cont.unbind(),
+                        ptr,
+                        len,
                     }
-                };
-                let dtype_f64 = np.getattr("float64")?;
-                let kwargs = PyDict::new(py);
-                kwargs.set_item("dtype", dtype_f64)?;
-                let cont = np.call_method("ascontiguousarray", (&item,), Some(&kwargs))?;
-                let (ptr, len, _) = try_array_interface_f64(&cont)?.ok_or_else(|| {
-                    PyValueError::new_err(
-                        "failed to convert eval_batch input to contiguous 1D float64 array",
-                    )
-                })?;
-                InputHold {
-                    _owner: cont.unbind(),
-                    ptr,
-                    len,
                 }
             };
 
@@ -903,8 +945,12 @@ impl CompiledExpr {
             return Ok(out_arr.unbind());
         }
 
-        let (out_ptr, out_len, readonly) = try_array_interface_f64(&out_arr)?
-            .ok_or_else(|| PyValueError::new_err("output NumPy buffer is not contiguous f64"))?;
+        let ArrayIface::ZeroCopy(out_ptr, out_len, readonly) = try_array_interface_f64(&out_arr)?
+        else {
+            return Err(PyValueError::new_err(
+                "output NumPy buffer is not contiguous f64",
+            ));
+        };
         if readonly || out_len != n {
             return Err(PyValueError::new_err(
                 "output NumPy buffer is read-only or has unexpected length",
@@ -920,8 +966,17 @@ impl CompiledExpr {
             // disjoint from all input arrays.
             let inputs: Vec<&[f64]> = input_ptrs
                 .iter()
-                .map(|&(p, l)| unsafe { std::slice::from_raw_parts(p as *const f64, l) })
+                .map(|&(p, l)| {
+                    if l == 0 {
+                        &[]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(p as *const f64, l) }
+                    }
+                })
                 .collect();
+            debug_assert!(
+                n > 0 && out_ptr != 0 && out_ptr.is_multiple_of(std::mem::align_of::<f64>())
+            );
             let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f64, n) };
             vm.eval_batch(&inputs, out_slice, parallel)
         });

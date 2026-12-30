@@ -10,6 +10,11 @@ readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
 description = "High-performance arena-backed symbolic math engine in Rust with Python bindings"
 
+[project.urls]
+Homepage = "https://github.com/MuhammadSadiyev/rsym"
+Repository = "https://github.com/MuhammadSadiyev/rsym"
+Issues = "https://github.com/MuhammadSadiyev/rsym/issues"
+
 [tool.maturin]
 manifest-path = "crates/rsym-py/Cargo.toml"
 python-source = "python"

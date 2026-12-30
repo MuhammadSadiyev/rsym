@@ -22,8 +22,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   wheels:
@@ -76,21 +75,28 @@ jobs:
           path: dist
 
   publish-pypi:
-    name: Publish to PyPI (OIDC Trusted Publishing)
+    name: Publish to PyPI (PYPI_API_TOKEN)
     needs: [wheels, sdist]
     if: github.event_name == 'push' || inputs.publish_pypi
     runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/rsym
     steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: wheels-*
           path: dist
           merge-multiple: true
+      - name: Verify PYPI_API_TOKEN secret is set
+        shell: bash
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -z "${PYPI_API_TOKEN:-}" ]; then
+            echo "ERROR: PYPI_API_TOKEN secret is not set." >&2
+            exit 1
+          fi
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
           skip-existing: true
 
   publish-crates:
@@ -148,6 +154,12 @@ jobs:
               fi
             elif echo "$out" | grep -Eiq "already exists|already uploaded"; then
               echo "Skipping $pkg (already published at this version)."
+            elif echo "$out" | grep -Eiq "429|too many requests|rate limit|try again after"; then
+              msg="crates.io rate limit (HTTP 429) hit at $pkg. Remaining crates can be published cleanly after cooldown via Actions -> Release -> workflow_dispatch (crates_batch=batch2 or all, publish_pypi=false)."
+              echo "::warning::$msg"
+              echo "### crates.io burst limit reached" >> "$GITHUB_STEP_SUMMARY"
+              echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
             else
               echo "ERROR: cargo publish -p $pkg failed with exit code $rc" >&2
               exit "$rc"
