@@ -149,6 +149,7 @@ pub enum NaryOp {
     Derivative,
     Order,
     AccumBounds,
+    RootOf,
     User(FuncId),
 }
 

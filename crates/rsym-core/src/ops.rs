@@ -341,6 +341,17 @@ impl Arena {
                                 return Err("AccumBounds must have exactly 2 args".into());
                             }
                         }
+                        crate::node::NaryOp::RootOf => {
+                            if slice.len() != 3 {
+                                return Err("RootOf must have exactly 3 args".into());
+                            }
+                            if !matches!(self.node(slice[1]), ExprNode::Symbol(_)) {
+                                return Err("RootOf bound variable must be a Symbol".into());
+                            }
+                            if num::as_i64(self, slice[2]).is_none_or(|k| k < 0) {
+                                return Err("RootOf index must be a non-negative integer".into());
+                            }
+                        }
                         crate::node::NaryOp::User(_) => {}
                     }
                     for &a in slice {
@@ -522,7 +533,7 @@ impl Arena {
             }
 
             let (c, unit) = self.split_add_term(arg)?;
-            if let Some(prev) = term_map.get(&unit).copied() {
+            if let Some(&prev) = term_map.get(&unit) {
                 let sum = num::num_add(self, prev, c)?;
                 if num::is_any_zero(self, sum) {
                     term_map.remove(&unit);
@@ -531,7 +542,6 @@ impl Arena {
                 }
             } else if !num::is_any_zero(self, c) {
                 term_map.insert(unit, c);
-                term_order.push(unit);
             }
         }
 
@@ -577,16 +587,13 @@ impl Arena {
             });
         }
 
-        // Collect live terms.
-        let mut live: Vec<AddTerm> = Vec::with_capacity(term_map.len());
-        for unit in term_order {
-            if let Some(&c) = term_map.get(&unit) {
-                live.push(AddTerm {
-                    term: unit,
-                    coeff: c,
-                });
-            }
-        }
+        // Collect live terms directly from `term_map` (avoids duplicate entries if a term
+        // canceled to zero and was re-inserted during accumulation).
+        let mut live: Vec<AddTerm> = term_map
+            .into_iter()
+            .map(|(term, coeff)| AddTerm { term, coeff })
+            .collect();
+        let _ = term_order;
 
         if live.is_empty() {
             return Ok(const_coeff);

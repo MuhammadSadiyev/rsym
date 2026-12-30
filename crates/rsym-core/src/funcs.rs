@@ -497,6 +497,43 @@ impl Arena {
         self.intern_unary_fn_raw(UnaryOp::Tanh, arg)
     }
 
+    /// Matches canonical positive exact special values (`1/2`, `sqrt(2)/2 = 2**(-1/2)`,
+    /// `sqrt(3)/2`, `sqrt(3)`, `sqrt(3)/3 = 3**(-1/2)`).
+    fn match_pos_special_val(&self, arg: ExprId) -> Option<&'static str> {
+        if num::as_small_rat(self, arg) == Some((1, 2)) {
+            return Some("1/2");
+        }
+        match *self.node(arg) {
+            ExprNode::Pow { base, exp } => {
+                let b = num::as_i64(self, base)?;
+                let e = num::as_small_rat(self, exp)?;
+                match (b, e) {
+                    (2, (-1, 2)) => Some("sqrt2/2"),
+                    (3, (1, 2)) => Some("sqrt3"),
+                    (3, (-1, 2)) => Some("sqrt3/3"),
+                    _ => None,
+                }
+            }
+            ExprNode::Mul {
+                coeff,
+                comm,
+                noncomm,
+            } if noncomm.is_empty() && comm.len == 1 => {
+                let p = self.pow_terms(comm)[0];
+                let b = num::as_i64(self, p.base)?;
+                let e = num::as_small_rat(self, p.exp)?;
+                let c = num::as_small_rat(self, coeff)?;
+                match (c, b, e) {
+                    ((1, 2), 2, (1, 2)) => Some("sqrt2/2"),
+                    ((1, 2), 3, (1, 2)) => Some("sqrt3/2"),
+                    ((1, 3), 3, (1, 2)) => Some("sqrt3/3"),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn eval_asin(&mut self, arg: ExprId) -> Result<ExprId, ArenaError> {
         if num::is_exact_zero(self, arg) {
             return Ok(arg);
@@ -510,6 +547,19 @@ impl Arena {
             let neg_half = self.intern_rat(-1, 2)?;
             let pi = self.intern_const(MathConst::Pi)?;
             return self.mul(neg_half, pi);
+        }
+        if let Some(tag) = self.match_pos_special_val(arg) {
+            let pi = self.intern_const(MathConst::Pi)?;
+            let d = match tag {
+                "1/2" => 6,
+                "sqrt2/2" => 4,
+                "sqrt3/2" => 3,
+                _ => 0,
+            };
+            if d != 0 {
+                let q = self.intern_rat(1, d)?;
+                return self.mul(q, pi);
+            }
         }
         if num::is_float(self, arg) {
             let v = num::to_f64(self, arg);
@@ -537,6 +587,35 @@ impl Arena {
         if num::is_exact_neg_one(self, arg) {
             return self.intern_const(MathConst::Pi);
         }
+        if let Some(tag) = self.match_pos_special_val(arg) {
+            let pi = self.intern_const(MathConst::Pi)?;
+            let d = match tag {
+                "1/2" => 3,
+                "sqrt2/2" => 4,
+                "sqrt3/2" => 6,
+                _ => 0,
+            };
+            if d != 0 {
+                let q = self.intern_rat(1, d)?;
+                return self.mul(q, pi);
+            }
+        }
+        if could_extract_minus_sign(self, arg) {
+            let pos_arg = self.neg(arg)?;
+            if let Some(tag) = self.match_pos_special_val(pos_arg) {
+                let pi = self.intern_const(MathConst::Pi)?;
+                let q = match tag {
+                    "1/2" => Some((2, 3)),
+                    "sqrt2/2" => Some((3, 4)),
+                    "sqrt3/2" => Some((5, 6)),
+                    _ => None,
+                };
+                if let Some((n, d)) = q {
+                    let frac = self.intern_rat(n, d)?;
+                    return self.mul(frac, pi);
+                }
+            }
+        }
         if num::is_float(self, arg) {
             let v = num::to_f64(self, arg);
             if (-1.0..=1.0).contains(&v) {
@@ -559,6 +638,18 @@ impl Arena {
             let q = self.intern_rat(-1, 4)?;
             let pi = self.intern_const(MathConst::Pi)?;
             return self.mul(q, pi);
+        }
+        if let Some(tag) = self.match_pos_special_val(arg) {
+            let pi = self.intern_const(MathConst::Pi)?;
+            let d = match tag {
+                "sqrt3" => 3,
+                "sqrt3/3" => 6,
+                _ => 0,
+            };
+            if d != 0 {
+                let q = self.intern_rat(1, d)?;
+                return self.mul(q, pi);
+            }
         }
         if num::is_float(self, arg) {
             return self.intern_float64(num::to_f64(self, arg).atan());
@@ -819,5 +910,20 @@ impl Arena {
         self.scratch_args.push(lo);
         self.scratch_args.push(hi);
         self.intern_nary_fn_from_scratch(NaryOp::AccumBounds, mark)
+    }
+
+    /// Constructs canonical indexed polynomial root `CRootOf(poly, index)` with bound variable `var`.
+    pub fn root_of(&mut self, poly: ExprId, var: ExprId, index: u32) -> Result<ExprId, ArenaError> {
+        if !matches!(self.node(var), ExprNode::Symbol(_)) {
+            return Err(ArenaError::InvalidArgument(
+                "CRootOf bound variable must be a Symbol".into(),
+            ));
+        }
+        let idx_id = self.intern_int(index as i64)?;
+        let mark = self.scratch_args.len();
+        self.scratch_args.push(poly);
+        self.scratch_args.push(var);
+        self.scratch_args.push(idx_id);
+        self.intern_nary_fn_from_scratch(NaryOp::RootOf, mark)
     }
 }

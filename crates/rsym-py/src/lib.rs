@@ -27,6 +27,20 @@ use rsym_core::{
 };
 use rustc_hash::FxHashMap;
 
+fn map_solver_err(err: rsym_solvers::SolverError) -> PyErr {
+    match err {
+        rsym_solvers::SolverError::BudgetExceeded { kind, limit } => {
+            PyMemoryError::new_err(format!("solver budget exceeded ({kind}, limit: {limit})"))
+        }
+        rsym_solvers::SolverError::NotImplemented(msg) => PyNotImplementedError::new_err(msg),
+        rsym_solvers::SolverError::InvalidArgument(msg) => PyValueError::new_err(msg),
+        rsym_solvers::SolverError::Arena(e) => map_arena_err(e),
+        rsym_solvers::SolverError::Poly(e) => map_poly_err(e),
+        rsym_solvers::SolverError::Matrix(e) => map_matrix_err(e),
+        rsym_solvers::SolverError::Simplify(e) => map_simplify_err(e),
+    }
+}
+
 fn map_simplify_err(err: rsym_simplify::SimplifyError) -> PyErr {
     match err {
         rsym_simplify::SimplifyError::BudgetExceeded { kind, limit } => {
@@ -75,6 +89,9 @@ fn find_free_symbols(arena: &Arena, root: ExprId) -> Vec<ExprId> {
                 stack.push(exp);
             }
             ExprNode::UnaryFn { arg, .. } => stack.push(arg),
+            ExprNode::NaryFn {
+                op: NaryOp::RootOf, ..
+            } => {}
             ExprNode::NaryFn { args, .. } => stack.extend_from_slice(arena.expr_args(args)),
             ExprNode::Add { coeff, terms } => {
                 stack.push(coeff);
@@ -165,84 +182,169 @@ impl SharedContext {
     }
 }
 
-struct PyContext {
-    arena: Arena,
-    roots: Vec<Option<ExprId>>,
-    free_slots: Vec<u32>,
-    live_roots: usize,
-    gc_threshold: Option<usize>,
-    next_gc_trigger: usize,
-}
+mod ctx_state {
+    use std::sync::Mutex;
 
-impl PyContext {
-    fn new(
-        max_nodes: Option<usize>,
-        max_pool_entries: Option<usize>,
-        gc_threshold: Option<usize>,
-    ) -> Self {
-        Self {
-            arena: Arena::with_limits(max_nodes, max_pool_entries),
-            roots: Vec::new(),
-            free_slots: Vec::new(),
-            live_roots: 0,
-            gc_threshold,
-            next_gc_trigger: gc_threshold.unwrap_or(usize::MAX),
-        }
+    use rsym_core::{Arena, ExprId, GcStats};
+
+    /// Batch root registrar that holds only root-table references (never `&mut Arena`).
+    pub(super) struct RootBatch<'a> {
+        roots: &'a mut Vec<Option<ExprId>>,
+        free_slots: &'a mut Vec<u32>,
+        live_roots: &'a mut usize,
     }
 
-    /// Top-level safepoint GC hook (NEVER called inside `intern_*` or Rust algorithms).
-    fn maybe_safepoint_gc(&mut self, pending_mutex: &Mutex<Vec<u32>>) {
-        if let Some(base) = self.gc_threshold
-            && self.arena.len() >= self.next_gc_trigger
-        {
-            self.drain_pending_frees(pending_mutex);
-            let stats = self.arena.gc(&mut self.roots);
-            // Grow next trigger proportionally to live nodes so GC stays amortized O(1).
-            self.next_gc_trigger = base.max(stats.nodes_after.saturating_mul(2));
-        }
-    }
-
-    fn run_gc(&mut self, pending_mutex: &Mutex<Vec<u32>>) -> rsym_core::GcStats {
-        self.drain_pending_frees(pending_mutex);
-        let stats = self.arena.gc(&mut self.roots);
-        if let Some(base) = self.gc_threshold {
-            self.next_gc_trigger = base.max(stats.nodes_after.saturating_mul(2));
-        }
-        stats
-    }
-
-    fn drain_pending_frees(&mut self, pending_mutex: &Mutex<Vec<u32>>) {
-        let mut pending = pending_mutex
-            .lock()
-            .expect("pending_frees mutex poisoned");
-        for slot in pending.drain(..) {
-            if let Some(entry) = self.roots.get_mut(slot as usize)
-                && entry.take().is_some()
-            {
-                self.live_roots -= 1;
-                self.free_slots.push(slot);
+    impl RootBatch<'_> {
+        #[inline]
+        pub(super) fn push(&mut self, id: ExprId) -> u32 {
+            *self.live_roots += 1;
+            if let Some(slot) = self.free_slots.pop() {
+                self.roots[slot as usize] = Some(id);
+                slot
+            } else {
+                let slot = u32::try_from(self.roots.len()).expect("root slot table overflow");
+                self.roots.push(Some(id));
+                slot
             }
         }
-    }
 
-    fn alloc_root(&mut self, id: ExprId, pending_mutex: &Mutex<Vec<u32>>) -> u32 {
-        self.drain_pending_frees(pending_mutex);
-        self.live_roots += 1;
-        if let Some(slot) = self.free_slots.pop() {
-            self.roots[slot as usize] = Some(id);
-            slot
-        } else {
-            let slot = u32::try_from(self.roots.len()).expect("root slot table overflow");
-            self.roots.push(Some(id));
-            slot
+        pub(super) fn push_slice(&mut self, ids: &[ExprId]) -> Vec<u32> {
+            let mut out = Vec::with_capacity(ids.len());
+            for &id in ids {
+                out.push(self.push(id));
+            }
+            out
         }
     }
 
-    #[inline]
-    fn get_root(&self, slot: u32) -> ExprId {
-        self.roots[slot as usize].expect("live Expr root slot must contain an ExprId")
+    pub(super) struct PyContext {
+        pub(super) arena: Arena,
+        roots: Vec<Option<ExprId>>,
+        free_slots: Vec<u32>,
+        live_roots: usize,
+        gc_threshold: Option<usize>,
+        next_gc_trigger: usize,
+    }
+
+    impl PyContext {
+        pub(super) fn new(
+            max_nodes: Option<usize>,
+            max_pool_entries: Option<usize>,
+            gc_threshold: Option<usize>,
+        ) -> Self {
+            Self {
+                arena: Arena::with_limits(max_nodes, max_pool_entries),
+                roots: Vec::new(),
+                free_slots: Vec::new(),
+                live_roots: 0,
+                gc_threshold,
+                next_gc_trigger: gc_threshold.unwrap_or(usize::MAX),
+            }
+        }
+
+        /// Strictly private safepoint GC hook — unreachable outside `mod ctx_state`.
+        fn maybe_safepoint_gc(&mut self, pending_mutex: &Mutex<Vec<u32>>) {
+            if let Some(base) = self.gc_threshold
+                && self.arena.len() >= self.next_gc_trigger
+            {
+                self.drain_pending_frees(pending_mutex);
+                let stats = self.arena.gc(&mut self.roots);
+                // Grow next trigger proportionally to live nodes so GC stays amortized O(1).
+                self.next_gc_trigger = base.max(stats.nodes_after.saturating_mul(2));
+            }
+        }
+
+        pub(super) fn run_gc(&mut self, pending_mutex: &Mutex<Vec<u32>>) -> GcStats {
+            self.drain_pending_frees(pending_mutex);
+            let stats = self.arena.gc(&mut self.roots);
+            if let Some(base) = self.gc_threshold {
+                self.next_gc_trigger = base.max(stats.nodes_after.saturating_mul(2));
+            }
+            stats
+        }
+
+        pub(super) fn drain_pending_frees(&mut self, pending_mutex: &Mutex<Vec<u32>>) {
+            let mut pending = pending_mutex
+                .lock()
+                .expect("pending_frees mutex poisoned");
+            for slot in pending.drain(..) {
+                if let Some(entry) = self.roots.get_mut(slot as usize)
+                    && entry.take().is_some()
+                {
+                    self.live_roots -= 1;
+                    self.free_slots.push(slot);
+                }
+            }
+        }
+
+        pub(super) fn alloc_root(&mut self, id: ExprId, pending_mutex: &Mutex<Vec<u32>>) -> u32 {
+            self.drain_pending_frees(pending_mutex);
+            let mut batch = RootBatch {
+                roots: &mut self.roots,
+                free_slots: &mut self.free_slots,
+                live_roots: &mut self.live_roots,
+            };
+            batch.push(id)
+        }
+
+        /// Registers `id` as a live root FIRST, then checks safepoint GC (compile-time safe).
+        pub(super) fn alloc_root_and_gc(
+            &mut self,
+            id: ExprId,
+            pending_mutex: &Mutex<Vec<u32>>,
+        ) -> u32 {
+            let slot = self.alloc_root(id, pending_mutex);
+            self.maybe_safepoint_gc(pending_mutex);
+            slot
+        }
+
+        /// Registers ALL `ids` as live roots FIRST, then checks safepoint GC (compile-time safe).
+        pub(super) fn alloc_roots_and_gc(
+            &mut self,
+            ids: &[ExprId],
+            pending_mutex: &Mutex<Vec<u32>>,
+        ) -> Vec<u32> {
+            self.drain_pending_frees(pending_mutex);
+            let mut batch = RootBatch {
+                roots: &mut self.roots,
+                free_slots: &mut self.free_slots,
+                live_roots: &mut self.live_roots,
+            };
+            let slots = batch.push_slice(ids);
+            self.maybe_safepoint_gc(pending_mutex);
+            slots
+        }
+
+        /// Registers an arbitrary structured batch of roots FIRST, then checks safepoint GC.
+        pub(super) fn root_batch_and_gc<R>(
+            &mut self,
+            pending_mutex: &Mutex<Vec<u32>>,
+            f: impl FnOnce(&mut RootBatch<'_>) -> R,
+        ) -> R {
+            self.drain_pending_frees(pending_mutex);
+            let mut batch = RootBatch {
+                roots: &mut self.roots,
+                free_slots: &mut self.free_slots,
+                live_roots: &mut self.live_roots,
+            };
+            let out = f(&mut batch);
+            self.maybe_safepoint_gc(pending_mutex);
+            out
+        }
+
+        #[inline]
+        pub(super) fn get_root(&self, slot: u32) -> ExprId {
+            self.roots[slot as usize].expect("live Expr root slot must contain an ExprId")
+        }
+
+        #[inline]
+        pub(super) fn live_roots(&self) -> usize {
+            self.live_roots
+        }
     }
 }
+
+use ctx_state::{PyContext, RootBatch};
 
 fn default_ctx_arc() -> Arc<SharedContext> {
     static DEFAULT_CTX: OnceLock<Arc<SharedContext>> = OnceLock::new();
@@ -590,6 +692,8 @@ struct SymPySingletons<'py> {
     cot_cls: Bound<'py, PyAny>,
     order_cls: Bound<'py, PyAny>,
     accum_bounds_cls: Bound<'py, PyAny>,
+    crootof_cls: Bound<'py, PyAny>,
+    eq_cls: Bound<'py, PyAny>,
     atan2_cls: Bound<'py, PyAny>,
     min_cls: Bound<'py, PyAny>,
     max_cls: Bound<'py, PyAny>,
@@ -631,6 +735,8 @@ impl<'py> SymPySingletons<'py> {
             cot_cls: sympy.getattr("cot")?,
             order_cls: sympy.getattr("Order")?,
             accum_bounds_cls: sympy.getattr("AccumBounds")?,
+            crootof_cls: sympy.getattr("CRootOf")?,
+            eq_cls: sympy.getattr("Eq")?,
             atan2_cls: sympy.getattr("atan2")?,
             min_cls: sympy.getattr("Min")?,
             max_cls: sympy.getattr("Max")?,
@@ -773,6 +879,14 @@ fn build_sympy_from_snapshot<'py>(
                         .accum_bounds_cls
                         .call1((py_args[0].clone_ref(py), py_args[1].clone_ref(py)))?
                         .unbind(),
+                    NaryOp::RootOf => {
+                        if py_args.len() != 3 {
+                            return Err(PyValueError::new_err("CRootOf expects 3 internal args"));
+                        }
+                        sp.crootof_cls
+                            .call1((py_args[0].clone_ref(py), py_args[2].clone_ref(py)))?
+                            .unbind()
+                    }
                     _ => {
                         let tuple = PyTuple::new(py, py_args)?;
                         let kwargs = PyDict::new(py);
@@ -782,7 +896,7 @@ fn build_sympy_from_snapshot<'py>(
                             NaryOp::Min => sp.min_cls.call(tuple, Some(&kwargs))?.unbind(),
                             NaryOp::Max => sp.max_cls.call(tuple, Some(&kwargs))?.unbind(),
                             NaryOp::Derivative => sp.deriv_cls.call(tuple, Some(&kwargs))?.unbind(),
-                            NaryOp::Order | NaryOp::AccumBounds => unreachable!(),
+                            NaryOp::Order | NaryOp::AccumBounds | NaryOp::RootOf => unreachable!(),
                             NaryOp::User(_) => {
                                 return Err(pyo3::exceptions::PyNotImplementedError::new_err(
                                     "user function export not implemented",
@@ -971,6 +1085,16 @@ fn capture_sympy_ir<'py>(
         let lo = capture_sympy_ir(&obj.getattr("min")?, sp, memo, out)?;
         let hi = capture_sympy_ir(&obj.getattr("max")?, sp, memo, out)?;
         PyAstNode::NaryFn(NaryOp::AccumBounds, vec![lo, hi])
+    } else if obj.is_instance(&sp.crootof_cls)? {
+        let poly_obj = obj.getattr("poly")?;
+        let poly_expr_obj = poly_obj.call_method0("as_expr")?;
+        let gen_obj = poly_obj.getattr("gen")?;
+        let idx_val: i64 = obj.getattr("index")?.extract()?;
+        let p_id = capture_sympy_ir(&poly_expr_obj, sp, memo, out)?;
+        let v_id = capture_sympy_ir(&gen_obj, sp, memo, out)?;
+        let i_id = out.len() as u32;
+        out.push(PyAstNode::SmallInt(idx_val));
+        PyAstNode::NaryFn(NaryOp::RootOf, vec![p_id, v_id, i_id])
     } else if obj.is_instance(&sp.cot_cls)? {
         let arg_obj = obj.getattr("args")?.get_item(0)?;
         let a = capture_sympy_ir(&arg_obj, sp, memo, out)?;
@@ -1061,6 +1185,17 @@ fn lower_ir_into_arena(arena: &mut Arena, nodes: &[PyAstNode], root: u32) -> Res
                         arena.order(mapped[0], vp)?
                     }
                     NaryOp::AccumBounds => arena.accum_bounds(mapped[0], mapped[1])?,
+                    NaryOp::RootOf => {
+                        let idx = num::as_i64(arena, mapped[2]).ok_or_else(|| {
+                            ArenaError::InvalidArgument("CRootOf index must be an integer".into())
+                        })?;
+                        if idx < 0 {
+                            return Err(ArenaError::InvalidArgument(
+                                "CRootOf index must be non-negative".into(),
+                            ));
+                        }
+                        arena.root_of(mapped[0], mapped[1], idx as u32)?
+                    }
                     NaryOp::User(_) => return Err(ArenaError::InvalidArgument("unsupported user func".into())),
                 }
             }
@@ -1526,7 +1661,7 @@ impl Context {
         self.inner.lock_state().arena.scratch_lens()
     }
     fn live_roots(&self) -> usize {
-        self.inner.lock_and_drain().live_roots
+        self.inner.lock_and_drain().live_roots()
     }
     fn max_nodes(&self) -> Option<usize> {
         self.inner.lock_state().arena.max_nodes()
@@ -1585,8 +1720,7 @@ impl Context {
         let aid = intern_operand(&mut guard, a_op).map_err(map_arena_err)?;
         let bid = intern_operand(&mut guard, b_op).map_err(map_arena_err)?;
         let res = rsym_polys::expr_gcd(&mut guard.arena, aid, bid).map_err(map_poly_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -1600,19 +1734,22 @@ impl Context {
         let mut guard = self.inner.lock_state();
         let root = guard.get_root(expr.slot);
         let (c_id, list) = rsym_polys::expr_sqf_list(&mut guard.arena, root).map_err(map_poly_err)?;
-        let c_slot = guard.alloc_root(c_id, &self.inner.pending_frees);
-        let mut out = Vec::with_capacity(list.len());
-        for (fid, mult) in list {
-            let f_slot = guard.alloc_root(fid, &self.inner.pending_frees);
-            out.push((
-                Expr {
-                    ctx: Arc::clone(&self.inner),
-                    slot: f_slot,
-                },
-                mult,
-            ));
-        }
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let (c_slot, out) = guard.root_batch_and_gc(&self.inner.pending_frees, |b| {
+            let cs = b.push(c_id);
+            let items = list
+                .into_iter()
+                .map(|(fid, mult)| {
+                    (
+                        Expr {
+                            ctx: Arc::clone(&self.inner),
+                            slot: b.push(fid),
+                        },
+                        mult,
+                    )
+                })
+                .collect();
+            (cs, items)
+        });
         drop(guard);
         Ok((
             Expr {
@@ -1630,19 +1767,22 @@ impl Context {
         let root = guard.get_root(expr.slot);
         let (c_id, list) =
             rsym_polys::expr_factor_list(&mut guard.arena, root).map_err(map_poly_err)?;
-        let c_slot = guard.alloc_root(c_id, &self.inner.pending_frees);
-        let mut out = Vec::with_capacity(list.len());
-        for (fid, mult) in list {
-            let f_slot = guard.alloc_root(fid, &self.inner.pending_frees);
-            out.push((
-                Expr {
-                    ctx: Arc::clone(&self.inner),
-                    slot: f_slot,
-                },
-                mult,
-            ));
-        }
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let (c_slot, out) = guard.root_batch_and_gc(&self.inner.pending_frees, |b| {
+            let cs = b.push(c_id);
+            let items = list
+                .into_iter()
+                .map(|(fid, mult)| {
+                    (
+                        Expr {
+                            ctx: Arc::clone(&self.inner),
+                            slot: b.push(fid),
+                        },
+                        mult,
+                    )
+                })
+                .collect();
+            (cs, items)
+        });
         drop(guard);
         Ok((
             Expr {
@@ -1659,8 +1799,7 @@ impl Context {
         let mut guard = self.inner.lock_state();
         let root = guard.get_root(expr.slot);
         let res = rsym_polys::expr_factor(&mut guard.arena, root).map_err(map_poly_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -1676,8 +1815,7 @@ impl Context {
         let aid = intern_operand(&mut guard, a_op).map_err(map_arena_err)?;
         let bid = intern_operand(&mut guard, b_op).map_err(map_arena_err)?;
         let res = rsym_polys::expr_lcm(&mut guard.arena, aid, bid).map_err(map_poly_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -1691,8 +1829,7 @@ impl Context {
         let mut guard = self.inner.lock_state();
         let root = guard.get_root(expr.slot);
         let res = rsym_polys::expr_cancel(&mut guard.arena, root).map_err(map_poly_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -1706,8 +1843,7 @@ impl Context {
         let mut guard = self.inner.lock_state();
         let root = guard.get_root(expr.slot);
         let res = rsym_polys::expr_together(&mut guard.arena, root).map_err(map_poly_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -1726,8 +1862,7 @@ impl Context {
         let root = guard.get_root(expr.slot);
         let vid = var.map(|v| guard.get_root(v.slot));
         let res = rsym_polys::expr_apart(&mut guard.arena, root, vid).map_err(map_poly_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -1898,12 +2033,18 @@ impl Context {
         // Compute Gröbner basis completely lock-free!
         let basis = rsym_polys::groebner_basis(&qq_polys, config).map_err(map_poly_err)?;
 
-        let mut out = Vec::with_capacity(basis.len());
-        let mut guard = self.inner.lock_state();
-        for b in &basis {
-            let eid =
-                rsym_polys::poly_qq_to_expr(&mut guard.arena, b, &gen_ids).map_err(map_arena_err)?;
-            let slot = guard.alloc_root(eid, &self.inner.pending_frees);
+        let slots = {
+            let mut guard = self.inner.lock_state();
+            let mut eids = Vec::with_capacity(basis.len());
+            for b in &basis {
+                let eid = rsym_polys::poly_qq_to_expr(&mut guard.arena, b, &gen_ids)
+                    .map_err(map_arena_err)?;
+                eids.push(eid);
+            }
+            guard.alloc_roots_and_gc(&eids, &self.inner.pending_frees)
+        };
+        let mut out = Vec::with_capacity(slots.len());
+        for slot in slots {
             out.push(
                 Py::new(
                     py,
@@ -1915,8 +2056,6 @@ impl Context {
                 .into_any(),
             );
         }
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
-        drop(guard);
         Ok(out)
     }
 
@@ -1977,20 +2116,26 @@ impl Context {
         let (qs, r) = rsym_polys::poly_reduced(&pf, &pd).map_err(map_poly_err)?;
 
         let mut guard = self.inner.lock_state();
-        let mut q_exprs = Vec::with_capacity(qs.len());
+        let mut q_ids = Vec::with_capacity(qs.len());
         for q in &qs {
-            let eid =
-                rsym_polys::poly_qq_to_expr(&mut guard.arena, q, &gen_ids).map_err(map_arena_err)?;
-            let slot = guard.alloc_root(eid, &self.inner.pending_frees);
-            q_exprs.push(Expr {
-                ctx: Arc::clone(&self.inner),
-                slot,
-            });
+            q_ids.push(
+                rsym_polys::poly_qq_to_expr(&mut guard.arena, q, &gen_ids)
+                    .map_err(map_arena_err)?,
+            );
         }
         let r_id =
             rsym_polys::poly_qq_to_expr(&mut guard.arena, &r, &gen_ids).map_err(map_arena_err)?;
-        let r_slot = guard.alloc_root(r_id, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let (q_exprs, r_slot) = guard.root_batch_and_gc(&self.inner.pending_frees, |b| {
+            let qes = b
+                .push_slice(&q_ids)
+                .into_iter()
+                .map(|slot| Expr {
+                    ctx: Arc::clone(&self.inner),
+                    slot,
+                })
+                .collect();
+            (qes, b.push(r_id))
+        });
         drop(guard);
         Ok((
             q_exprs,
@@ -2069,9 +2214,7 @@ impl Context {
             var_ids.push(intern_operand(&mut guard, op).map_err(map_arena_err)?);
         }
         let h = rsym_matrices::hessian(&mut guard.arena, root, &var_ids).map_err(map_matrix_err)?;
-        let mat = alloc_matrix_from_dense(&self.inner, &mut guard, h);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
-        Ok(mat)
+        Ok(alloc_matrix_from_dense_and_gc(&self.inner, &mut guard, h))
     }
 
     #[pyo3(name = "Order", signature = (expr, *args))]
@@ -2184,8 +2327,7 @@ impl Context {
             rsym_calculus::SeriesBudget::default(),
         )
         .map_err(map_calculus_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -2201,9 +2343,9 @@ impl Context {
         let vid = guard.get_root(x.slot);
         let (c_id, e_id) =
             rsym_calculus::leadterm(&mut guard.arena, eid, vid).map_err(map_calculus_err)?;
-        let c_slot = guard.alloc_root(c_id, &self.inner.pending_frees);
-        let e_slot = guard.alloc_root(e_id, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let (c_slot, e_slot) = guard.root_batch_and_gc(&self.inner.pending_frees, |b| {
+            (b.push(c_id), b.push(e_id))
+        });
         drop(guard);
         Ok((
             Expr {
@@ -2241,8 +2383,7 @@ impl Context {
             rsym_calculus::LimitBudget::default(),
         )
         .map_err(map_calculus_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -2261,8 +2402,7 @@ impl Context {
             rsym_simplify::SimplifyConfig { ratio, max_steps },
         )
         .map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -2275,8 +2415,7 @@ impl Context {
         let mut guard = self.inner.lock_state();
         let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
         let res = rsym_simplify::trigsimp(&mut guard.arena, eid).map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -2289,8 +2428,7 @@ impl Context {
         let mut guard = self.inner.lock_state();
         let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
         let res = rsym_simplify::ratsimp(&mut guard.arena, eid).map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -2310,8 +2448,7 @@ impl Context {
         let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
         let res = rsym_simplify::powsimp(&mut guard.arena, eid, comb, force)
             .map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -2326,8 +2463,7 @@ impl Context {
         let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
         let res = rsym_simplify::powdenest(&mut guard.arena, eid, force)
             .map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -2342,8 +2478,7 @@ impl Context {
         let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
         let res = rsym_simplify::logcombine(&mut guard.arena, eid, force)
             .map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -2356,8 +2491,7 @@ impl Context {
         let mut guard = self.inner.lock_state();
         let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
         let res = rsym_simplify::radsimp(&mut guard.arena, eid).map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -2381,8 +2515,7 @@ impl Context {
             sids.push(intern_operand(&mut guard, op).map_err(map_arena_err)?);
         }
         let res = rsym_simplify::collect(&mut guard.arena, eid, &sids).map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
@@ -2395,13 +2528,318 @@ impl Context {
         let mut guard = self.inner.lock_state();
         let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
         let res = rsym_simplify::exptrigsimp(&mut guard.arena, eid).map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
-        guard.maybe_safepoint_gc(&self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
             slot,
         })
+    }
+
+    /// Computes a symbolic equation `Eq(lhs, rhs)` rooted in this context.
+    #[pyo3(name = "Eq", signature = (lhs, rhs = None))]
+    fn eq_expr(&self, lhs: &Bound<'_, PyAny>, rhs: Option<&Bound<'_, PyAny>>) -> PyResult<Eq> {
+        let lhs_op = extract_py_operand(&self.inner, lhs)?;
+        let rhs_op = match rhs {
+            Some(r) => extract_py_operand(&self.inner, r)?,
+            None => PyOperand::SmallInt(0),
+        };
+        let mut guard = self.inner.lock_state();
+        let lid = intern_operand(&mut guard, lhs_op).map_err(map_arena_err)?;
+        let rid = intern_operand(&mut guard, rhs_op).map_err(map_arena_err)?;
+        let (ls, rs) = guard.root_batch_and_gc(&self.inner.pending_frees, |b| {
+            (b.push(lid), b.push(rid))
+        });
+        drop(guard);
+        Ok(Eq {
+            ctx: Arc::clone(&self.inner),
+            lhs_slot: ls,
+            rhs_slot: rs,
+        })
+    }
+
+    /// Constructs canonical indexed polynomial root `CRootOf(poly, index, var=None)`.
+    #[pyo3(name = "CRootOf", signature = (poly, index, var = None))]
+    fn crootof(
+        &self,
+        poly: &Bound<'_, PyAny>,
+        index: u32,
+        var: Option<&Expr>,
+    ) -> PyResult<Expr> {
+        if let Some(v) = var {
+            ensure_same_ctx(&self.inner, &v.ctx)?;
+        }
+        let p_op = extract_py_operand(&self.inner, poly)?;
+        let mut guard = self.inner.lock_state();
+        let pid = intern_operand(&mut guard, p_op).map_err(map_arena_err)?;
+        let vid = match var {
+            Some(v) => guard.get_root(v.slot),
+            None => {
+                let syms = find_free_symbols(&guard.arena, pid);
+                if syms.len() != 1 {
+                    return Err(PyValueError::new_err(
+                        "CRootOf requires a univariate polynomial (pass var=... explicitly if ambiguous)",
+                    ));
+                }
+                syms[0]
+            }
+        };
+        let (p_qq, _) =
+            rsym_polys::dup::bridge::expr_to_dup_qq(&guard.arena, pid, Some(vid))
+                .map_err(map_poly_err)?;
+        let (_, prim) = p_qq.num.primitive_part();
+        let prim_expr =
+            rsym_polys::dup::bridge::dup_zz_to_expr(&mut guard.arena, &prim, Some(vid))
+                .map_err(map_poly_err)?;
+        let ivs = rsym_solvers::isolate_real_roots_sqf(&prim);
+        if (index as usize) >= ivs.len() {
+            return Err(PyValueError::new_err(format!(
+                "CRootOf index {index} out of range (polynomial has {} real roots)",
+                ivs.len()
+            )));
+        }
+        let res = guard
+            .arena
+            .root_of(prim_expr, vid, index)
+            .map_err(map_arena_err)?;
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    /// Solves a linear system given equations (`Expr`/`Eq`) or `(A, b)` matrix pair.
+    #[pyo3(signature = (system, *vars))]
+    fn linsolve(&self, system: &Bound<'_, PyAny>, vars: &Bound<'_, PyTuple>) -> PyResult<Set> {
+        let var_ops = extract_var_tuple(&self.inner, vars)?;
+        if let Ok(tup) = system.cast::<PyTuple>()
+            && tup.len() == 2
+            && let (Ok(a_m), Ok(b_m)) = (tup.get_item(0)?.cast::<Matrix>(), tup.get_item(1)?.cast::<Matrix>())
+        {
+            let a_ref = a_m.borrow();
+            let b_ref = b_m.borrow();
+            ensure_same_ctx(&self.inner, &a_ref.ctx)?;
+            ensure_same_ctx(&self.inner, &b_ref.ctx)?;
+            let mut guard = self.inner.lock_state();
+            let a = a_ref.dense_locked(&guard);
+            let b = b_ref.dense_locked(&guard);
+            let mut vids = Vec::with_capacity(var_ops.len());
+            for op in var_ops {
+                vids.push(intern_operand(&mut guard, op).map_err(map_arena_err)?);
+            }
+            if vids.is_empty() {
+                for i in 0..a.cols {
+                    vids.push(
+                        guard
+                            .arena
+                            .intern_symbol(&format!("tau{i}"), AssumptionBits::default_symbol())
+                            .map_err(map_arena_err)?,
+                    );
+                }
+            }
+            let set = rsym_solvers::linsolve_matrix(&mut guard.arena, &a, &b, &vids)
+                .map_err(map_solver_err)?;
+            return Ok(alloc_set_and_gc(&self.inner, &mut guard, set));
+        }
+
+        let eq_ops = extract_eq_or_expr_list(&self.inner, system)?;
+        let mut guard = self.inner.lock_state();
+        let mut eids = Vec::with_capacity(eq_ops.len());
+        for op in eq_ops {
+            eids.push(intern_eq_operand(&mut guard, op).map_err(map_arena_err)?);
+        }
+        let mut vids = Vec::with_capacity(var_ops.len());
+        for op in var_ops {
+            vids.push(intern_operand(&mut guard, op).map_err(map_arena_err)?);
+        }
+        let set = rsym_solvers::linsolve(&mut guard.arena, &eids, &vids).map_err(map_solver_err)?;
+        Ok(alloc_set_and_gc(&self.inner, &mut guard, set))
+    }
+
+    /// Exact polynomial roots dictionary `{root: multiplicity}` (degrees 1..=4 per factor).
+    #[pyo3(signature = (poly, var = None))]
+    fn roots(
+        &self,
+        py: Python<'_>,
+        poly: &Bound<'_, PyAny>,
+        var: Option<&Expr>,
+    ) -> PyResult<Py<PyDict>> {
+        if let Some(v) = var {
+            ensure_same_ctx(&self.inner, &v.ctx)?;
+        }
+        let p_op = extract_eq_or_expr_item(&self.inner, poly)?;
+        let pairs: Vec<(Expr, u32)> = {
+            let mut guard = self.inner.lock_state();
+            let pid = intern_eq_operand(&mut guard, p_op).map_err(map_arena_err)?;
+            let vid = match var {
+                Some(v) => guard.get_root(v.slot),
+                None => {
+                    let syms = find_free_symbols(&guard.arena, pid);
+                    if syms.len() != 1 {
+                        return Err(PyValueError::new_err(
+                            "roots() requires a variable when polynomial has != 1 symbol",
+                        ));
+                    }
+                    syms[0]
+                }
+            };
+            let rs = rsym_solvers::poly_roots(&mut guard.arena, pid, vid).map_err(map_solver_err)?;
+            guard.root_batch_and_gc(&self.inner.pending_frees, |b| {
+                rs.into_iter()
+                    .map(|(id, mult)| {
+                        (
+                            Expr {
+                                ctx: Arc::clone(&self.inner),
+                                slot: b.push(id),
+                            },
+                            mult,
+                        )
+                    })
+                    .collect()
+            })
+        };
+        let dict = PyDict::new(py);
+        for (e, m) in pairs {
+            dict.set_item(e, m)?;
+        }
+        Ok(dict.unbind())
+    }
+
+    /// All real roots of a univariate `ZZ`/`QQ` polynomial (ascending, with multiplicity).
+    #[pyo3(signature = (poly, var = None))]
+    fn real_roots(
+        &self,
+        poly: &Bound<'_, PyAny>,
+        var: Option<&Expr>,
+    ) -> PyResult<Vec<Expr>> {
+        if let Some(v) = var {
+            ensure_same_ctx(&self.inner, &v.ctx)?;
+        }
+        let p_op = extract_eq_or_expr_item(&self.inner, poly)?;
+        let mut guard = self.inner.lock_state();
+        let pid = intern_eq_operand(&mut guard, p_op).map_err(map_arena_err)?;
+        let vid = match var {
+            Some(v) => guard.get_root(v.slot),
+            None => {
+                let syms = find_free_symbols(&guard.arena, pid);
+                if syms.len() != 1 {
+                    return Err(PyValueError::new_err(
+                        "real_roots() requires a variable when polynomial has != 1 symbol",
+                    ));
+                }
+                syms[0]
+            }
+        };
+        let rs = rsym_solvers::real_roots(&mut guard.arena, pid, vid).map_err(map_solver_err)?;
+        let slots = guard.alloc_roots_and_gc(&rs, &self.inner.pending_frees);
+        drop(guard);
+        Ok(slots
+            .into_iter()
+            .map(|slot| Expr {
+                ctx: Arc::clone(&self.inner),
+                slot,
+            })
+            .collect())
+    }
+
+    /// Univariate solver returning a sorted list of verified exact roots (`solve(eq, x)`).
+    #[pyo3(signature = (expr_or_eq, var = None))]
+    fn solve(
+        &self,
+        expr_or_eq: &Bound<'_, PyAny>,
+        var: Option<&Expr>,
+    ) -> PyResult<Vec<Expr>> {
+        if let Some(v) = var {
+            ensure_same_ctx(&self.inner, &v.ctx)?;
+        }
+        let item = extract_eq_or_expr_item(&self.inner, expr_or_eq)?;
+        let mut guard = self.inner.lock_state();
+        let eid = intern_eq_operand(&mut guard, item).map_err(map_arena_err)?;
+        let vid = match var {
+            Some(v) => guard.get_root(v.slot),
+            None => {
+                let syms = find_free_symbols(&guard.arena, eid);
+                if syms.len() != 1 {
+                    return Err(PyValueError::new_err(
+                        "solve() requires var=... when expression does not have exactly 1 free symbol",
+                    ));
+                }
+                syms[0]
+            }
+        };
+        let rs = rsym_solvers::solve(&mut guard.arena, eid, vid).map_err(map_solver_err)?;
+        let slots = guard.alloc_roots_and_gc(&rs, &self.inner.pending_frees);
+        drop(guard);
+        Ok(slots
+            .into_iter()
+            .map(|slot| Expr {
+                ctx: Arc::clone(&self.inner),
+                slot,
+            })
+            .collect())
+    }
+
+    /// Set-valued univariate solver `solveset(eq, x, domain=Complexes|Reals)`.
+    #[pyo3(signature = (expr_or_eq, var = None, domain = None))]
+    fn solveset(
+        &self,
+        expr_or_eq: &Bound<'_, PyAny>,
+        var: Option<&Expr>,
+        domain: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Set> {
+        if let Some(v) = var {
+            ensure_same_ctx(&self.inner, &v.ctx)?;
+        }
+        let dom = parse_domain_arg(domain)?;
+        let item = extract_eq_or_expr_item(&self.inner, expr_or_eq)?;
+        let mut guard = self.inner.lock_state();
+        let eid = intern_eq_operand(&mut guard, item).map_err(map_arena_err)?;
+        let vid = match var {
+            Some(v) => guard.get_root(v.slot),
+            None => {
+                let syms = find_free_symbols(&guard.arena, eid);
+                if syms.len() != 1 {
+                    return Err(PyValueError::new_err(
+                        "solveset() requires var=... when expression does not have exactly 1 free symbol",
+                    ));
+                }
+                syms[0]
+            }
+        };
+        let set =
+            rsym_solvers::solveset(&mut guard.arena, eid, vid, dom).map_err(map_solver_err)?;
+        Ok(alloc_set_and_gc(&self.inner, &mut guard, set))
+    }
+
+    /// Nonlinear polynomial system solver via Lex Reduced Gröbner basis.
+    #[pyo3(signature = (system, *vars, max_steps = rsym_polys::DEFAULT_GROEBNER_MAX_STEPS, max_basis = rsym_polys::DEFAULT_GROEBNER_MAX_BASIS))]
+    fn nonlinsolve(
+        &self,
+        system: &Bound<'_, PyAny>,
+        vars: &Bound<'_, PyTuple>,
+        max_steps: usize,
+        max_basis: usize,
+    ) -> PyResult<Set> {
+        let eq_ops = extract_eq_or_expr_list(&self.inner, system)?;
+        let var_ops = extract_var_tuple(&self.inner, vars)?;
+        let mut guard = self.inner.lock_state();
+        let mut eids = Vec::with_capacity(eq_ops.len());
+        for op in eq_ops {
+            eids.push(intern_eq_operand(&mut guard, op).map_err(map_arena_err)?);
+        }
+        let mut vids = Vec::with_capacity(var_ops.len());
+        for op in var_ops {
+            vids.push(intern_operand(&mut guard, op).map_err(map_arena_err)?);
+        }
+        let cfg = rsym_polys::GroebnerConfig {
+            max_steps,
+            max_basis,
+        };
+        let set =
+            rsym_solvers::nonlinsolve(&mut guard.arena, &eids, &vids, cfg).map_err(map_solver_err)?;
+        Ok(alloc_set_and_gc(&self.inner, &mut guard, set))
     }
 
     fn count_ops(&self, expr: &Expr) -> PyResult<usize> {
@@ -2541,8 +2979,7 @@ impl Expr {
         let mut guard = self.ctx.lock_state();
         let root = guard.get_root(self.slot);
         let res = rsym_polys::expand(&mut guard.arena, root).map_err(map_arena_err)?;
-        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.ctx),
@@ -2687,8 +3124,7 @@ impl Expr {
             rsym_simplify::SimplifyConfig { ratio, max_steps },
         )
         .map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.ctx),
@@ -2700,8 +3136,7 @@ impl Expr {
         let mut guard = self.ctx.lock_state();
         let root = guard.get_root(self.slot);
         let res = rsym_simplify::trigsimp(&mut guard.arena, root).map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.ctx),
@@ -2713,8 +3148,7 @@ impl Expr {
         let mut guard = self.ctx.lock_state();
         let root = guard.get_root(self.slot);
         let res = rsym_simplify::ratsimp(&mut guard.arena, root).map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.ctx),
@@ -2733,8 +3167,7 @@ impl Expr {
         let root = guard.get_root(self.slot);
         let res = rsym_simplify::powsimp(&mut guard.arena, root, comb, force)
             .map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.ctx),
@@ -2748,8 +3181,7 @@ impl Expr {
         let root = guard.get_root(self.slot);
         let res = rsym_simplify::powdenest(&mut guard.arena, root, force)
             .map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.ctx),
@@ -2763,8 +3195,7 @@ impl Expr {
         let root = guard.get_root(self.slot);
         let res = rsym_simplify::logcombine(&mut guard.arena, root, force)
             .map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.ctx),
@@ -2776,8 +3207,7 @@ impl Expr {
         let mut guard = self.ctx.lock_state();
         let root = guard.get_root(self.slot);
         let res = rsym_simplify::radsimp(&mut guard.arena, root).map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.ctx),
@@ -2800,8 +3230,7 @@ impl Expr {
             sids.push(intern_operand(&mut guard, op).map_err(map_arena_err)?);
         }
         let res = rsym_simplify::collect(&mut guard.arena, root, &sids).map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.ctx),
@@ -2813,8 +3242,7 @@ impl Expr {
         let mut guard = self.ctx.lock_state();
         let root = guard.get_root(self.slot);
         let res = rsym_simplify::exptrigsimp(&mut guard.arena, root).map_err(map_simplify_err)?;
-        let slot = guard.alloc_root(res, &self.ctx.pending_frees);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.ctx),
@@ -2826,6 +3254,96 @@ impl Expr {
         let guard = self.ctx.lock_state();
         let root = guard.get_root(self.slot);
         rsym_simplify::count_ops(&guard.arena, root)
+    }
+
+    /// Evaluates a constant expression or `CRootOf` numerically (`Decimal` for real, `complex` otherwise).
+    #[pyo3(signature = (prec = 15))]
+    fn evalf(&self, py: Python<'_>, prec: usize) -> PyResult<Py<PyAny>> {
+        enum EvalOut {
+            DecimalStr(String),
+            Complex(f64, f64),
+        }
+        let out = {
+            let guard = self.ctx.lock_state();
+            let root = guard.get_root(self.slot);
+            if let ExprNode::NaryFn {
+                op: NaryOp::RootOf,
+                args,
+            } = *guard.arena.node(root)
+            {
+                let sl = guard.arena.expr_args(args);
+                let idx = num::as_i64(&guard.arena, sl[2]).ok_or_else(|| {
+                    PyValueError::new_err("invalid CRootOf index")
+                })? as usize;
+                let (p_qq, _) =
+                    rsym_polys::dup::bridge::expr_to_dup_qq(&guard.arena, sl[0], Some(sl[1]))
+                        .map_err(map_poly_err)?;
+                let dec = rsym_solvers::eval_rootof_decimal(&p_qq.num, idx, prec)
+                    .map_err(map_solver_err)?;
+                EvalOut::DecimalStr(dec)
+            } else {
+                let z = rsym_solvers::eval_complex_f64(&guard.arena, root, &FxHashMap::default())
+                    .ok_or_else(|| {
+                        PyValueError::new_err(format!(
+                            "cannot numerically evaluate '{}' (contains unbound symbols or non-finite value)",
+                            guard.arena.display_expr(root)
+                        ))
+                    })?;
+                if z.1.abs() <= 1e-12 * z.0.abs().max(1.0) {
+                    let s = format!("{:.*}", prec.clamp(1, 50), z.0);
+                    EvalOut::DecimalStr(s)
+                } else {
+                    EvalOut::Complex(z.0, z.1)
+                }
+            }
+        };
+        match out {
+            EvalOut::DecimalStr(s) => {
+                let dec_cls = py.import("decimal")?.getattr("Decimal")?;
+                Ok(dec_cls.call1((s,))?.unbind())
+            }
+            EvalOut::Complex(re, im) => Ok(pyo3::types::PyComplex::from_doubles(py, re, im)
+                .into_any()
+                .unbind()),
+        }
+    }
+
+    /// Returns the certified exact rational isolating interval `(lo, hi)` for a `CRootOf`.
+    fn root_interval(&self) -> PyResult<(Expr, Expr)> {
+        let mut guard = self.ctx.lock_state();
+        let root = guard.get_root(self.slot);
+        let ExprNode::NaryFn {
+            op: NaryOp::RootOf,
+            args,
+        } = *guard.arena.node(root)
+        else {
+            return Err(PyValueError::new_err(
+                "root_interval() is only defined for CRootOf expressions",
+            ));
+        };
+        let sl = guard.arena.expr_args(args);
+        let idx = num::as_i64(&guard.arena, sl[2])
+            .ok_or_else(|| PyValueError::new_err("invalid CRootOf index"))? as usize;
+        let (p_qq, _) =
+            rsym_polys::dup::bridge::expr_to_dup_qq(&guard.arena, sl[0], Some(sl[1]))
+                .map_err(map_poly_err)?;
+        let (lo_id, hi_id) =
+            rsym_solvers::rootof_interval_expr(&mut guard.arena, &p_qq.num, idx)
+                .map_err(map_solver_err)?;
+        let (lo_s, hi_s) = guard.root_batch_and_gc(&self.ctx.pending_frees, |b| {
+            (b.push(lo_id), b.push(hi_id))
+        });
+        drop(guard);
+        Ok((
+            Expr {
+                ctx: Arc::clone(&self.ctx),
+                slot: lo_s,
+            },
+            Expr {
+                ctx: Arc::clone(&self.ctx),
+                slot: hi_s,
+            },
+        ))
     }
 
     fn __str__(&self) -> String {
@@ -3207,6 +3725,20 @@ fn map_matrix_err(err: rsym_matrices::MatrixError) -> PyErr {
     }
 }
 
+fn alloc_matrix_from_dense_and_gc(
+    ctx: &Arc<SharedContext>,
+    guard: &mut PyContext,
+    m: rsym_matrices::DenseMatrix,
+) -> Matrix {
+    let slots = guard.alloc_roots_and_gc(&m.data, &ctx.pending_frees);
+    Matrix {
+        ctx: Arc::clone(ctx),
+        rows: m.rows,
+        cols: m.cols,
+        slots,
+    }
+}
+
 fn alloc_matrix_from_dense(
     ctx: &Arc<SharedContext>,
     guard: &mut PyContext,
@@ -3406,9 +3938,7 @@ fn build_matrix_from_args(ctx: &Arc<SharedContext>, args: &Bound<'_, PyTuple>) -
         ids.push(intern_operand(&mut guard, op).map_err(map_arena_err)?);
     }
     let dm = rsym_matrices::DenseMatrix::new(rows, cols, ids).map_err(map_matrix_err)?;
-    let mat = alloc_matrix_from_dense(ctx, &mut guard, dm);
-    guard.maybe_safepoint_gc(&ctx.pending_frees);
-    Ok(mat)
+    Ok(alloc_matrix_from_dense_and_gc(ctx, &mut guard, dm))
 }
 
 fn normalize_index(idx: isize, len: usize) -> PyResult<usize> {
@@ -3675,9 +4205,7 @@ impl Matrix {
             let a = self.dense_locked(&guard);
             let b = oref.dense_locked(&guard);
             let out = a.matmul(&mut guard.arena, &b).map_err(map_matrix_err)?;
-            let mat = alloc_matrix_from_dense(&self.ctx, &mut guard, out);
-            guard.maybe_safepoint_gc(&self.ctx.pending_frees);
-            return Ok(mat);
+            return Ok(alloc_matrix_from_dense_and_gc(&self.ctx, &mut guard, out));
         }
         self.apply_scalar(other, false)
     }
@@ -3692,9 +4220,7 @@ impl Matrix {
         let a = self.dense_locked(&guard);
         let b = other.dense_locked(&guard);
         let out = a.matmul(&mut guard.arena, &b).map_err(map_matrix_err)?;
-        let mat = alloc_matrix_from_dense(&self.ctx, &mut guard, out);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
-        Ok(mat)
+        Ok(alloc_matrix_from_dense_and_gc(&self.ctx, &mut guard, out))
     }
 
     fn trace(&self) -> PyResult<Expr> {
@@ -3747,8 +4273,7 @@ impl Matrix {
             let gens = lm.gens().to_vec();
             let mut guard = self.ctx.lock_state();
             let id = rq.into_expr(&mut guard.arena, &gens).map_err(map_matrix_err)?;
-            let slot = guard.alloc_root(id, &self.ctx.pending_frees);
-            guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+            let slot = guard.alloc_root_and_gc(id, &self.ctx.pending_frees);
             drop(guard);
             return Ok(Expr {
                 ctx: Arc::clone(&self.ctx),
@@ -3758,8 +4283,7 @@ impl Matrix {
         let mut guard = self.ctx.lock_state();
         let dm = self.dense_locked(&guard);
         let id = rsym_matrices::det(&mut guard.arena, &dm).map_err(map_matrix_err)?;
-        let slot = guard.alloc_root(id, &self.ctx.pending_frees);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let slot = guard.alloc_root_and_gc(id, &self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.ctx),
@@ -3795,20 +4319,17 @@ impl Matrix {
             for rq in rqs {
                 data.push(rq.into_expr(&mut guard.arena, &gens).map_err(map_matrix_err)?);
             }
-            let mat = alloc_matrix_from_dense(
+            let mat = alloc_matrix_from_dense_and_gc(
                 &self.ctx,
                 &mut guard,
                 rsym_matrices::DenseMatrix { rows, cols, data },
             );
-            guard.maybe_safepoint_gc(&self.ctx.pending_frees);
             return Ok((mat, pivots));
         }
         let mut guard = self.ctx.lock_state();
         let dm = self.dense_locked(&guard);
         let (out, pivots) = rsym_matrices::rref(&mut guard.arena, &dm).map_err(map_matrix_err)?;
-        let mat = alloc_matrix_from_dense(&self.ctx, &mut guard, out);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
-        Ok((mat, pivots))
+        Ok((alloc_matrix_from_dense_and_gc(&self.ctx, &mut guard, out), pivots))
     }
 
     fn inv(&self) -> PyResult<Matrix> {
@@ -3831,7 +4352,7 @@ impl Matrix {
             for rq in rqs {
                 data.push(rq.into_expr(&mut guard.arena, &gens).map_err(map_matrix_err)?);
             }
-            let mat = alloc_matrix_from_dense(
+            return Ok(alloc_matrix_from_dense_and_gc(
                 &self.ctx,
                 &mut guard,
                 rsym_matrices::DenseMatrix {
@@ -3839,16 +4360,12 @@ impl Matrix {
                     cols: n,
                     data,
                 },
-            );
-            guard.maybe_safepoint_gc(&self.ctx.pending_frees);
-            return Ok(mat);
+            ));
         }
         let mut guard = self.ctx.lock_state();
         let dm = self.dense_locked(&guard);
         let out = rsym_matrices::inv(&mut guard.arena, &dm).map_err(map_matrix_err)?;
-        let mat = alloc_matrix_from_dense(&self.ctx, &mut guard, out);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
-        Ok(mat)
+        Ok(alloc_matrix_from_dense_and_gc(&self.ctx, &mut guard, out))
     }
 
     fn nullspace(&self) -> PyResult<Vec<Matrix>> {
@@ -3861,33 +4378,40 @@ impl Matrix {
             let vecs = lm.nullspace();
             let gens = lm.gens().to_vec();
             let mut guard = self.ctx.lock_state();
-            let mut out = Vec::with_capacity(vecs.len());
+            let mut id_vecs = Vec::with_capacity(vecs.len());
             for v in vecs {
                 let mut data = Vec::with_capacity(v.len());
                 for rq in v {
                     data.push(rq.into_expr(&mut guard.arena, &gens).map_err(map_matrix_err)?);
                 }
-                out.push(alloc_matrix_from_dense(
-                    &self.ctx,
-                    &mut guard,
-                    rsym_matrices::DenseMatrix {
+                id_vecs.push(data);
+            }
+            let out = guard.root_batch_and_gc(&self.ctx.pending_frees, |b| {
+                id_vecs
+                    .into_iter()
+                    .map(|data| Matrix {
+                        ctx: Arc::clone(&self.ctx),
                         rows: self.cols,
                         cols: 1,
-                        data,
-                    },
-                ));
-            }
-            guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+                        slots: b.push_slice(&data),
+                    })
+                    .collect::<Vec<Matrix>>()
+            });
             return Ok(out);
         }
         let mut guard = self.ctx.lock_state();
         let dm = self.dense_locked(&guard);
         let vecs = rsym_matrices::nullspace(&mut guard.arena, &dm).map_err(map_matrix_err)?;
-        let out = vecs
-            .into_iter()
-            .map(|v| alloc_matrix_from_dense(&self.ctx, &mut guard, v))
-            .collect();
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let out = guard.root_batch_and_gc(&self.ctx.pending_frees, |b| {
+            vecs.into_iter()
+                .map(|v| Matrix {
+                    ctx: Arc::clone(&self.ctx),
+                    rows: v.rows,
+                    cols: v.cols,
+                    slots: b.push_slice(&v.data),
+                })
+                .collect()
+        });
         Ok(out)
     }
 
@@ -3895,11 +4419,16 @@ impl Matrix {
         let mut guard = self.ctx.lock_state();
         let dm = self.dense_locked(&guard);
         let vecs = rsym_matrices::columnspace(&mut guard.arena, &dm).map_err(map_matrix_err)?;
-        let out = vecs
-            .into_iter()
-            .map(|v| alloc_matrix_from_dense(&self.ctx, &mut guard, v))
-            .collect();
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let out = guard.root_batch_and_gc(&self.ctx.pending_frees, |b| {
+            vecs.into_iter()
+                .map(|v| Matrix {
+                    ctx: Arc::clone(&self.ctx),
+                    rows: v.rows,
+                    cols: v.cols,
+                    slots: b.push_slice(&v.data),
+                })
+                .collect()
+        });
         Ok(out)
     }
 
@@ -3927,21 +4456,17 @@ impl Matrix {
             for rq in rqs {
                 data.push(rq.into_expr(&mut guard.arena, &gens).map_err(map_matrix_err)?);
             }
-            let mat = alloc_matrix_from_dense(
+            return Ok(alloc_matrix_from_dense_and_gc(
                 &self.ctx,
                 &mut guard,
                 rsym_matrices::DenseMatrix { rows, cols, data },
-            );
-            guard.maybe_safepoint_gc(&self.ctx.pending_frees);
-            return Ok(mat);
+            ));
         }
         let mut guard = self.ctx.lock_state();
         let a = self.dense_locked(&guard);
         let b = rhs.dense_locked(&guard);
         let out = rsym_matrices::lu_solve(&mut guard.arena, &a, &b).map_err(map_matrix_err)?;
-        let mat = alloc_matrix_from_dense(&self.ctx, &mut guard, out);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
-        Ok(mat)
+        Ok(alloc_matrix_from_dense_and_gc(&self.ctx, &mut guard, out))
     }
 
     fn solve(&self, rhs: &Matrix) -> PyResult<Matrix> {
@@ -3977,8 +4502,7 @@ impl Matrix {
             };
             let id = rsym_matrices::charpoly_coeffs_to_expr(&mut guard.arena, coeffs, &gens, vid)
                 .map_err(map_matrix_err)?;
-            let slot = guard.alloc_root(id, &self.ctx.pending_frees);
-            guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+            let slot = guard.alloc_root_and_gc(id, &self.ctx.pending_frees);
             drop(guard);
             return Ok(Expr {
                 ctx: Arc::clone(&self.ctx),
@@ -3995,8 +4519,7 @@ impl Matrix {
                 .map_err(map_arena_err)?,
         };
         let id = rsym_matrices::charpoly(&mut guard.arena, &dm, vid).map_err(map_matrix_err)?;
-        let slot = guard.alloc_root(id, &self.ctx.pending_frees);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let slot = guard.alloc_root_and_gc(id, &self.ctx.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.ctx),
@@ -4009,19 +4532,19 @@ impl Matrix {
             let mut guard = self.ctx.lock_state();
             let dm = self.dense_locked(&guard);
             let vals = rsym_matrices::eigenvals(&mut guard.arena, &dm).map_err(map_matrix_err)?;
-            let mut out = Vec::with_capacity(vals.len());
-            for (id, mult) in vals {
-                let slot = guard.alloc_root(id, &self.ctx.pending_frees);
-                out.push((
-                    Expr {
-                        ctx: Arc::clone(&self.ctx),
-                        slot,
-                    },
-                    mult,
-                ));
-            }
-            guard.maybe_safepoint_gc(&self.ctx.pending_frees);
-            out
+            guard.root_batch_and_gc(&self.ctx.pending_frees, |b| {
+                vals.into_iter()
+                    .map(|(id, mult)| {
+                        (
+                            Expr {
+                                ctx: Arc::clone(&self.ctx),
+                                slot: b.push(id),
+                            },
+                            mult,
+                        )
+                    })
+                    .collect()
+            })
         };
         // Insert into PyDict AFTER releasing `state` mutex (dict.set_item calls Expr::__hash__!).
         let dict = PyDict::new(py);
@@ -4035,20 +4558,26 @@ impl Matrix {
         let mut guard = self.ctx.lock_state();
         let dm = self.dense_locked(&guard);
         let res = rsym_matrices::eigenvects(&mut guard.arena, &dm).map_err(map_matrix_err)?;
-        let mut out = Vec::with_capacity(res.len());
-        for (val_id, mult, vecs) in res {
-            let slot = guard.alloc_root(val_id, &self.ctx.pending_frees);
-            let val_e = Expr {
-                ctx: Arc::clone(&self.ctx),
-                slot,
-            };
-            let basis = vecs
-                .into_iter()
-                .map(|v| alloc_matrix_from_dense(&self.ctx, &mut guard, v))
-                .collect();
-            out.push((val_e, mult, basis));
-        }
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
+        let out = guard.root_batch_and_gc(&self.ctx.pending_frees, |b| {
+            res.into_iter()
+                .map(|(val_id, mult, vecs)| {
+                    let val_e = Expr {
+                        ctx: Arc::clone(&self.ctx),
+                        slot: b.push(val_id),
+                    };
+                    let basis = vecs
+                        .into_iter()
+                        .map(|v| Matrix {
+                            ctx: Arc::clone(&self.ctx),
+                            rows: v.rows,
+                            cols: v.cols,
+                            slots: b.push_slice(&v.data),
+                        })
+                        .collect();
+                    (val_e, mult, basis)
+                })
+                .collect()
+        });
         Ok(out)
     }
 
@@ -4066,9 +4595,7 @@ impl Matrix {
         }
         let jac =
             rsym_matrices::jacobian(&mut guard.arena, &dm, &var_ids).map_err(map_matrix_err)?;
-        let mat = alloc_matrix_from_dense(&self.ctx, &mut guard, jac);
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
-        Ok(mat)
+        Ok(alloc_matrix_from_dense_and_gc(&self.ctx, &mut guard, jac))
     }
 
     #[pyo3(signature = (ratio = 1.7, max_steps = 256))]
@@ -4082,7 +4609,7 @@ impl Matrix {
                 .map_err(map_simplify_err)?;
             data.push(simp);
         }
-        let mat = alloc_matrix_from_dense(
+        Ok(alloc_matrix_from_dense_and_gc(
             &self.ctx,
             &mut guard,
             rsym_matrices::DenseMatrix {
@@ -4090,9 +4617,7 @@ impl Matrix {
                 cols: self.cols,
                 data,
             },
-        );
-        guard.maybe_safepoint_gc(&self.ctx.pending_frees);
-        Ok(mat)
+        ))
     }
 }
 
@@ -5301,6 +5826,911 @@ fn count_ops(expr: &Expr) -> usize {
     expr.count_ops()
 }
 
+// ---------------------------------------------------------------------------
+// Phase 4A: `Eq`, `Set`, `CRootOf`, `linsolve`, `roots`, `real_roots`,
+// `solve`, `solveset`, `nonlinsolve`
+// ---------------------------------------------------------------------------
+
+enum EqOperand {
+    Expr(PyOperand),
+    Diff(PyOperand, PyOperand),
+}
+
+fn extract_eq_or_expr_item(ctx: &Arc<SharedContext>, obj: &Bound<'_, PyAny>) -> PyResult<EqOperand> {
+    if let Ok(eq) = obj.cast::<Eq>() {
+        let er = eq.borrow();
+        ensure_same_ctx(ctx, &er.ctx)?;
+        return Ok(EqOperand::Diff(
+            PyOperand::Slot(er.lhs_slot),
+            PyOperand::Slot(er.rhs_slot),
+        ));
+    }
+    Ok(EqOperand::Expr(extract_py_operand(ctx, obj)?))
+}
+
+fn extract_eq_or_expr_list(
+    ctx: &Arc<SharedContext>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<Vec<EqOperand>> {
+    let mut out = Vec::new();
+    for item in obj.try_iter()? {
+        out.push(extract_eq_or_expr_item(ctx, &item?)?);
+    }
+    Ok(out)
+}
+
+fn extract_var_tuple(ctx: &Arc<SharedContext>, vars: &Bound<'_, PyTuple>) -> PyResult<Vec<PyOperand>> {
+    if vars.len() == 1 {
+        let first = vars.get_item(0)?;
+        if !first.is_instance_of::<Expr>() && first.try_iter().is_ok() {
+            let mut out = Vec::new();
+            for item in first.try_iter()? {
+                out.push(extract_py_operand(ctx, &item?)?);
+            }
+            return Ok(out);
+        }
+    }
+    let mut out = Vec::with_capacity(vars.len());
+    for item in vars.iter() {
+        out.push(extract_py_operand(ctx, &item)?);
+    }
+    Ok(out)
+}
+
+fn intern_eq_operand(guard: &mut PyContext, op: EqOperand) -> Result<ExprId, ArenaError> {
+    match op {
+        EqOperand::Expr(o) => intern_operand(guard, o),
+        EqOperand::Diff(l, r) => {
+            let lid = intern_operand(guard, l)?;
+            let rid = intern_operand(guard, r)?;
+            guard.arena.sub(lid, rid)
+        }
+    }
+}
+
+fn parse_domain_arg(domain: Option<&Bound<'_, PyAny>>) -> PyResult<rsym_solvers::Domain> {
+    let Some(d) = domain else {
+        return Ok(rsym_solvers::Domain::Complexes);
+    };
+    if let Ok(s) = d.cast::<Set>() {
+        return match s.borrow().repr {
+            PySetRepr::Reals => Ok(rsym_solvers::Domain::Reals),
+            PySetRepr::Complexes => Ok(rsym_solvers::Domain::Complexes),
+            _ => Err(PyValueError::new_err(
+                "solveset domain must be rsym.Reals or rsym.Complexes",
+            )),
+        };
+    }
+    if let Ok(name) = d.extract::<String>() {
+        return match name.as_str() {
+            "Reals" | "R" | "real" => Ok(rsym_solvers::Domain::Reals),
+            "Complexes" | "C" | "complex" => Ok(rsym_solvers::Domain::Complexes),
+            other => Err(PyValueError::new_err(format!("unknown domain: {other}"))),
+        };
+    }
+    Err(PyTypeError::new_err(
+        "solveset domain must be rsym.Reals, rsym.Complexes, or string",
+    ))
+}
+
+/// Symbolic equation `Eq(lhs, rhs)` with root-tracked endpoints.
+#[pyclass]
+pub struct Eq {
+    ctx: Arc<SharedContext>,
+    lhs_slot: u32,
+    rhs_slot: u32,
+}
+
+impl Drop for Eq {
+    fn drop(&mut self) {
+        self.ctx.enqueue_free(self.lhs_slot);
+        self.ctx.enqueue_free(self.rhs_slot);
+    }
+}
+
+#[pymethods]
+impl Eq {
+    #[new]
+    #[pyo3(signature = (lhs, rhs = None))]
+    fn py_new(lhs: &Bound<'_, PyAny>, rhs: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let ctx = if let Ok(e) = lhs.cast::<Expr>() {
+            Context {
+                inner: Arc::clone(&e.borrow().ctx),
+            }
+        } else if let Some(r) = rhs
+            && let Ok(e) = r.cast::<Expr>()
+        {
+            Context {
+                inner: Arc::clone(&e.borrow().ctx),
+            }
+        } else {
+            default_context()
+        };
+        ctx.eq_expr(lhs, rhs)
+    }
+
+    #[getter]
+    fn lhs(&self) -> Expr {
+        let mut guard = self.ctx.lock_state();
+        let id = guard.get_root(self.lhs_slot);
+        let slot = guard.alloc_root(id, &self.ctx.pending_frees);
+        drop(guard);
+        Expr {
+            ctx: Arc::clone(&self.ctx),
+            slot,
+        }
+    }
+
+    #[getter]
+    fn rhs(&self) -> Expr {
+        let mut guard = self.ctx.lock_state();
+        let id = guard.get_root(self.rhs_slot);
+        let slot = guard.alloc_root(id, &self.ctx.pending_frees);
+        drop(guard);
+        Expr {
+            ctx: Arc::clone(&self.ctx),
+            slot,
+        }
+    }
+
+    fn as_expr(&self) -> PyResult<Expr> {
+        let mut guard = self.ctx.lock_state();
+        let l = guard.get_root(self.lhs_slot);
+        let r = guard.get_root(self.rhs_slot);
+        let diff = guard.arena.sub(l, r).map_err(map_arena_err)?;
+        let slot = guard.alloc_root_and_gc(diff, &self.ctx.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.ctx),
+            slot,
+        })
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        let Ok(o) = other.cast::<Eq>() else {
+            return false;
+        };
+        let oref = o.borrow();
+        if !Arc::ptr_eq(&self.ctx, &oref.ctx) {
+            return false;
+        }
+        let guard = self.ctx.lock_state();
+        guard.get_root(self.lhs_slot) == guard.get_root(oref.lhs_slot)
+            && guard.get_root(self.rhs_slot) == guard.get_root(oref.rhs_slot)
+    }
+
+    fn to_sympy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let (l_snaps, l_root, r_snaps, r_root) = {
+            let guard = self.ctx.lock_state();
+            let (ls, lr) = snapshot_dag_iter(&guard.arena, guard.get_root(self.lhs_slot));
+            let (rs, rr) = snapshot_dag_iter(&guard.arena, guard.get_root(self.rhs_slot));
+            (ls, lr, rs, rr)
+        };
+        let sp = SymPySingletons::load(py)?;
+        let l_py = build_sympy_from_snapshot(py, &l_snaps, l_root, &sp, false)?;
+        let r_py = build_sympy_from_snapshot(py, &r_snaps, r_root, &sp, false)?;
+        Ok(sp.eq_cls.call1((l_py, r_py))?.unbind())
+    }
+
+    fn __str__(&self) -> String {
+        let guard = self.ctx.lock_state();
+        let l = guard.arena.display_expr(guard.get_root(self.lhs_slot));
+        let r = guard.arena.display_expr(guard.get_root(self.rhs_slot));
+        format!("Eq({l}, {r})")
+    }
+
+    fn __repr__(&self) -> String {
+        self.__str__()
+    }
+}
+
+enum PySetRepr {
+    EmptySet,
+    Reals,
+    Complexes,
+    FiniteSet(Vec<u32>),
+    FiniteTupleSet(Vec<Vec<u32>>),
+    Interval {
+        start: u32,
+        end: u32,
+        left_open: bool,
+        right_open: bool,
+    },
+    Union(Vec<PySetRepr>),
+    Intersection(Vec<PySetRepr>),
+    Complement(Box<PySetRepr>, Box<PySetRepr>),
+}
+
+impl PySetRepr {
+    fn free_all(&self, ctx: &SharedContext) {
+        match self {
+            PySetRepr::EmptySet | PySetRepr::Reals | PySetRepr::Complexes => {}
+            PySetRepr::FiniteSet(xs) => {
+                for &s in xs {
+                    ctx.enqueue_free(s);
+                }
+            }
+            PySetRepr::FiniteTupleSet(ts) => {
+                for t in ts {
+                    for &s in t {
+                        ctx.enqueue_free(s);
+                    }
+                }
+            }
+            PySetRepr::Interval { start, end, .. } => {
+                ctx.enqueue_free(*start);
+                ctx.enqueue_free(*end);
+            }
+            PySetRepr::Union(ps) | PySetRepr::Intersection(ps) => {
+                for p in ps {
+                    p.free_all(ctx);
+                }
+            }
+            PySetRepr::Complement(a, b) => {
+                a.free_all(ctx);
+                b.free_all(ctx);
+            }
+        }
+    }
+
+    fn to_symset(&self, guard: &PyContext) -> rsym_solvers::SymSet {
+        match self {
+            PySetRepr::EmptySet => rsym_solvers::SymSet::EmptySet,
+            PySetRepr::Reals => rsym_solvers::SymSet::Reals,
+            PySetRepr::Complexes => rsym_solvers::SymSet::Complexes,
+            PySetRepr::FiniteSet(xs) => rsym_solvers::SymSet::FiniteSet(
+                xs.iter().map(|&s| guard.get_root(s)).collect(),
+            ),
+            PySetRepr::FiniteTupleSet(ts) => rsym_solvers::SymSet::FiniteTupleSet(
+                ts.iter()
+                    .map(|t| t.iter().map(|&s| guard.get_root(s)).collect())
+                    .collect(),
+            ),
+            PySetRepr::Interval {
+                start,
+                end,
+                left_open,
+                right_open,
+            } => rsym_solvers::SymSet::Interval {
+                start: guard.get_root(*start),
+                end: guard.get_root(*end),
+                left_open: *left_open,
+                right_open: *right_open,
+            },
+            PySetRepr::Union(ps) => {
+                rsym_solvers::SymSet::Union(ps.iter().map(|p| p.to_symset(guard)).collect())
+            }
+            PySetRepr::Intersection(ps) => rsym_solvers::SymSet::Intersection(
+                ps.iter().map(|p| p.to_symset(guard)).collect(),
+            ),
+            PySetRepr::Complement(a, b) => rsym_solvers::SymSet::Complement(
+                Box::new(a.to_symset(guard)),
+                Box::new(b.to_symset(guard)),
+            ),
+        }
+    }
+}
+
+fn root_symset_with_batch(batch: &mut RootBatch<'_>, s: rsym_solvers::SymSet) -> PySetRepr {
+    match s {
+        rsym_solvers::SymSet::EmptySet => PySetRepr::EmptySet,
+        rsym_solvers::SymSet::Reals => PySetRepr::Reals,
+        rsym_solvers::SymSet::Complexes => PySetRepr::Complexes,
+        rsym_solvers::SymSet::FiniteSet(xs) => PySetRepr::FiniteSet(batch.push_slice(&xs)),
+        rsym_solvers::SymSet::FiniteTupleSet(ts) => PySetRepr::FiniteTupleSet(
+            ts.into_iter().map(|t| batch.push_slice(&t)).collect(),
+        ),
+        rsym_solvers::SymSet::Interval {
+            start,
+            end,
+            left_open,
+            right_open,
+        } => PySetRepr::Interval {
+            start: batch.push(start),
+            end: batch.push(end),
+            left_open,
+            right_open,
+        },
+        rsym_solvers::SymSet::Union(ps) => PySetRepr::Union(
+            ps.into_iter()
+                .map(|p| root_symset_with_batch(batch, p))
+                .collect(),
+        ),
+        rsym_solvers::SymSet::Intersection(ps) => PySetRepr::Intersection(
+            ps.into_iter()
+                .map(|p| root_symset_with_batch(batch, p))
+                .collect(),
+        ),
+        rsym_solvers::SymSet::Complement(a, b) => PySetRepr::Complement(
+            Box::new(root_symset_with_batch(batch, *a)),
+            Box::new(root_symset_with_batch(batch, *b)),
+        ),
+    }
+}
+
+fn alloc_set_and_gc(
+    ctx: &Arc<SharedContext>,
+    guard: &mut PyContext,
+    s: rsym_solvers::SymSet,
+) -> Set {
+    let repr = guard.root_batch_and_gc(&ctx.pending_frees, |b| root_symset_with_batch(b, s));
+    Set {
+        ctx: Arc::clone(ctx),
+        repr,
+    }
+}
+
+enum SetSnap {
+    EmptySet,
+    Reals,
+    Complexes,
+    FiniteSet(Vec<(Vec<SnapNode>, u32)>),
+    FiniteTupleSet(Vec<Vec<(Vec<SnapNode>, u32)>>),
+    Interval {
+        start: (Vec<SnapNode>, u32),
+        end: (Vec<SnapNode>, u32),
+        left_open: bool,
+        right_open: bool,
+    },
+    Union(Vec<SetSnap>),
+    Intersection(Vec<SetSnap>),
+    Complement(Box<SetSnap>, Box<SetSnap>),
+}
+
+fn snapshot_symset(arena: &Arena, s: &rsym_solvers::SymSet) -> SetSnap {
+    match s {
+        rsym_solvers::SymSet::EmptySet => SetSnap::EmptySet,
+        rsym_solvers::SymSet::Reals => SetSnap::Reals,
+        rsym_solvers::SymSet::Complexes => SetSnap::Complexes,
+        rsym_solvers::SymSet::FiniteSet(xs) => {
+            SetSnap::FiniteSet(xs.iter().map(|&id| snapshot_dag_iter(arena, id)).collect())
+        }
+        rsym_solvers::SymSet::FiniteTupleSet(ts) => SetSnap::FiniteTupleSet(
+            ts.iter()
+                .map(|t| t.iter().map(|&id| snapshot_dag_iter(arena, id)).collect())
+                .collect(),
+        ),
+        rsym_solvers::SymSet::Interval {
+            start,
+            end,
+            left_open,
+            right_open,
+        } => SetSnap::Interval {
+            start: snapshot_dag_iter(arena, *start),
+            end: snapshot_dag_iter(arena, *end),
+            left_open: *left_open,
+            right_open: *right_open,
+        },
+        rsym_solvers::SymSet::Union(ps) => {
+            SetSnap::Union(ps.iter().map(|p| snapshot_symset(arena, p)).collect())
+        }
+        rsym_solvers::SymSet::Intersection(ps) => {
+            SetSnap::Intersection(ps.iter().map(|p| snapshot_symset(arena, p)).collect())
+        }
+        rsym_solvers::SymSet::Complement(a, b) => SetSnap::Complement(
+            Box::new(snapshot_symset(arena, a)),
+            Box::new(snapshot_symset(arena, b)),
+        ),
+    }
+}
+
+fn build_sympy_set(
+    py: Python<'_>,
+    sympy: &Bound<'_, PyModule>,
+    sp: &SymPySingletons<'_>,
+    snap: &SetSnap,
+) -> PyResult<Py<PyAny>> {
+    let s_mod = sympy.getattr("S")?;
+    match snap {
+        SetSnap::EmptySet => Ok(s_mod.getattr("EmptySet")?.unbind()),
+        SetSnap::Reals => Ok(s_mod.getattr("Reals")?.unbind()),
+        SetSnap::Complexes => Ok(s_mod.getattr("Complexes")?.unbind()),
+        SetSnap::FiniteSet(xs) => {
+            let mut items = Vec::with_capacity(xs.len());
+            for (nodes, root) in xs {
+                items.push(build_sympy_from_snapshot(py, nodes, *root, sp, true)?);
+            }
+            let tup = PyTuple::new(py, items)?;
+            Ok(sympy.getattr("FiniteSet")?.call1(tup)?.unbind())
+        }
+        SetSnap::FiniteTupleSet(ts) => {
+            let tuple_cls = sympy.getattr("Tuple")?;
+            let mut items = Vec::with_capacity(ts.len());
+            for t in ts {
+                let mut elems = Vec::with_capacity(t.len());
+                for (nodes, root) in t {
+                    elems.push(build_sympy_from_snapshot(py, nodes, *root, sp, true)?);
+                }
+                let etup = PyTuple::new(py, elems)?;
+                items.push(tuple_cls.call1(etup)?.unbind());
+            }
+            let tup = PyTuple::new(py, items)?;
+            Ok(sympy.getattr("FiniteSet")?.call1(tup)?.unbind())
+        }
+        SetSnap::Interval {
+            start,
+            end,
+            left_open,
+            right_open,
+        } => {
+            let s_py = build_sympy_from_snapshot(py, &start.0, start.1, sp, true)?;
+            let e_py = build_sympy_from_snapshot(py, &end.0, end.1, sp, true)?;
+            Ok(sympy
+                .getattr("Interval")?
+                .call1((s_py, e_py, *left_open, *right_open))?
+                .unbind())
+        }
+        SetSnap::Union(ps) => {
+            let mut items = Vec::with_capacity(ps.len());
+            for p in ps {
+                items.push(build_sympy_set(py, sympy, sp, p)?);
+            }
+            let tup = PyTuple::new(py, items)?;
+            Ok(sympy.getattr("Union")?.call1(tup)?.unbind())
+        }
+        SetSnap::Intersection(ps) => {
+            let mut items = Vec::with_capacity(ps.len());
+            for p in ps {
+                items.push(build_sympy_set(py, sympy, sp, p)?);
+            }
+            let tup = PyTuple::new(py, items)?;
+            Ok(sympy.getattr("Intersection")?.call1(tup)?.unbind())
+        }
+        SetSnap::Complement(a, b) => {
+            let a_py = build_sympy_set(py, sympy, sp, a)?;
+            let b_py = build_sympy_set(py, sympy, sp, b)?;
+            Ok(sympy.getattr("Complement")?.call1((a_py, b_py))?.unbind())
+        }
+    }
+}
+
+/// Canonical symbolic set (`EmptySet`, `Reals`, `Complexes`, `FiniteSet`, `Interval`, `Union`, `Intersection`, `Complement`).
+#[pyclass]
+pub struct Set {
+    ctx: Arc<SharedContext>,
+    repr: PySetRepr,
+}
+
+impl Drop for Set {
+    fn drop(&mut self) {
+        self.repr.free_all(&self.ctx);
+    }
+}
+
+impl Set {
+    fn unify_ctx(&self, other: &Set) -> PyResult<Arc<SharedContext>> {
+        let self_pure = matches!(
+            self.repr,
+            PySetRepr::EmptySet | PySetRepr::Reals | PySetRepr::Complexes
+        );
+        let other_pure = matches!(
+            other.repr,
+            PySetRepr::EmptySet | PySetRepr::Reals | PySetRepr::Complexes
+        );
+        if Arc::ptr_eq(&self.ctx, &other.ctx) || other_pure {
+            Ok(Arc::clone(&self.ctx))
+        } else if self_pure {
+            Ok(Arc::clone(&other.ctx))
+        } else {
+            Err(PyValueError::new_err(
+                "cannot combine rsym.Set objects from different Context instances",
+            ))
+        }
+    }
+}
+
+#[pymethods]
+impl Set {
+    #[getter]
+    fn is_empty(&self) -> bool {
+        matches!(self.repr, PySetRepr::EmptySet)
+    }
+
+    fn union(&self, other: &Set) -> PyResult<Set> {
+        let ctx = self.unify_ctx(other)?;
+        let mut guard = ctx.lock_state();
+        let a = self.repr.to_symset(&guard);
+        let b = other.repr.to_symset(&guard);
+        let u = rsym_solvers::SymSet::union(&guard.arena, a, b);
+        Ok(alloc_set_and_gc(&ctx, &mut guard, u))
+    }
+
+    fn intersect(&self, other: &Set) -> PyResult<Set> {
+        let ctx = self.unify_ctx(other)?;
+        let mut guard = ctx.lock_state();
+        let a = self.repr.to_symset(&guard);
+        let b = other.repr.to_symset(&guard);
+        let inter = rsym_solvers::SymSet::intersect(&guard.arena, a, b);
+        Ok(alloc_set_and_gc(&ctx, &mut guard, inter))
+    }
+
+    fn complement(&self, other: &Set) -> PyResult<Set> {
+        let ctx = self.unify_ctx(other)?;
+        let mut guard = ctx.lock_state();
+        let a = self.repr.to_symset(&guard);
+        let b = other.repr.to_symset(&guard);
+        let comp = rsym_solvers::SymSet::complement(&guard.arena, a, b);
+        Ok(alloc_set_and_gc(&ctx, &mut guard, comp))
+    }
+
+    fn __or__(&self, other: &Set) -> PyResult<Set> {
+        self.union(other)
+    }
+
+    fn __and__(&self, other: &Set) -> PyResult<Set> {
+        self.intersect(other)
+    }
+
+    fn __sub__(&self, other: &Set) -> PyResult<Set> {
+        self.complement(other)
+    }
+
+    fn __len__(&self) -> PyResult<usize> {
+        match &self.repr {
+            PySetRepr::EmptySet => Ok(0),
+            PySetRepr::FiniteSet(xs) => Ok(xs.len()),
+            PySetRepr::FiniteTupleSet(ts) => Ok(ts.len()),
+            _ => Err(PyTypeError::new_err("set is infinite or non-finite")),
+        }
+    }
+
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let list = pyo3::types::PyList::empty(py);
+        match &self.repr {
+            PySetRepr::EmptySet => {}
+            PySetRepr::FiniteSet(xs) => {
+                let slots = {
+                    let mut guard = self.ctx.lock_state();
+                    let ids: Vec<ExprId> = xs.iter().map(|&s| guard.get_root(s)).collect();
+                    guard.alloc_roots_and_gc(&ids, &self.ctx.pending_frees)
+                };
+                for slot in slots {
+                    list.append(Expr {
+                        ctx: Arc::clone(&self.ctx),
+                        slot,
+                    })?;
+                }
+            }
+            PySetRepr::FiniteTupleSet(ts) => {
+                let copied: Vec<Vec<Expr>> = {
+                    let mut guard = self.ctx.lock_state();
+                    let id_vecs: Vec<Vec<ExprId>> = ts
+                        .iter()
+                        .map(|t| t.iter().map(|&s| guard.get_root(s)).collect())
+                        .collect();
+                    guard.root_batch_and_gc(&self.ctx.pending_frees, |b| {
+                        id_vecs
+                            .into_iter()
+                            .map(|v| {
+                                v.into_iter()
+                                    .map(|id| Expr {
+                                        ctx: Arc::clone(&self.ctx),
+                                        slot: b.push(id),
+                                    })
+                                    .collect()
+                            })
+                            .collect()
+                    })
+                };
+                for tup in copied {
+                    list.append(PyTuple::new(py, tup)?)?;
+                }
+            }
+            _ => return Err(PyTypeError::new_err("cannot iterate over infinite or symbolic set")),
+        }
+        Ok(list.try_iter()?.into_any().unbind())
+    }
+
+    fn __contains__(&self, item: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let op = extract_py_operand(&self.ctx, item)?;
+        let mut guard = self.ctx.lock_state();
+        let id = intern_operand(&mut guard, op).map_err(map_arena_err)?;
+        let set = self.repr.to_symset(&guard);
+        match set.contains(&guard.arena, id) {
+            Some(v) => Ok(v),
+            None => Err(PyTypeError::new_err("membership is undecidable for this set")),
+        }
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        let Ok(o) = other.cast::<Set>() else {
+            return false;
+        };
+        let oref = o.borrow();
+        let self_pure = matches!(
+            self.repr,
+            PySetRepr::EmptySet | PySetRepr::Reals | PySetRepr::Complexes
+        );
+        let other_pure = matches!(
+            oref.repr,
+            PySetRepr::EmptySet | PySetRepr::Reals | PySetRepr::Complexes
+        );
+        if self_pure && other_pure {
+            return matches!(
+                (&self.repr, &oref.repr),
+                (PySetRepr::EmptySet, PySetRepr::EmptySet)
+                    | (PySetRepr::Reals, PySetRepr::Reals)
+                    | (PySetRepr::Complexes, PySetRepr::Complexes)
+            );
+        }
+        if !Arc::ptr_eq(&self.ctx, &oref.ctx) {
+            return false;
+        }
+        let guard = self.ctx.lock_state();
+        self.repr.to_symset(&guard) == oref.repr.to_symset(&guard)
+    }
+
+    fn to_sympy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let snap = {
+            let guard = self.ctx.lock_state();
+            let s = self.repr.to_symset(&guard);
+            snapshot_symset(&guard.arena, &s)
+        };
+        let sympy = py.import("sympy")?;
+        let sp = SymPySingletons::load(py)?;
+        build_sympy_set(py, &sympy, &sp, &snap)
+    }
+
+    fn __str__(&self) -> String {
+        let guard = self.ctx.lock_state();
+        self.repr.to_symset(&guard).display(&guard.arena)
+    }
+
+    fn __repr__(&self) -> String {
+        self.__str__()
+    }
+}
+
+#[pyfunction]
+#[pyo3(name = "FiniteSet", signature = (*args))]
+fn py_finite_set(args: &Bound<'_, PyTuple>) -> PyResult<Set> {
+    if args.is_empty() {
+        return Ok(Set {
+            ctx: default_ctx_arc(),
+            repr: PySetRepr::EmptySet,
+        });
+    }
+    let ctx_arc = {
+        let mut found = None;
+        for a in args.iter() {
+            if let Ok(e) = a.cast::<Expr>() {
+                found = Some(Arc::clone(&e.borrow().ctx));
+                break;
+            }
+        }
+        found.unwrap_or_else(default_ctx_arc)
+    };
+    let ops: Vec<PyOperand> = args
+        .iter()
+        .map(|a| extract_py_operand(&ctx_arc, &a))
+        .collect::<PyResult<_>>()?;
+    let mut guard = ctx_arc.lock_state();
+    let mut ids = Vec::with_capacity(ops.len());
+    for op in ops {
+        ids.push(intern_operand(&mut guard, op).map_err(map_arena_err)?);
+    }
+    let s = rsym_solvers::SymSet::finite(&guard.arena, ids);
+    Ok(alloc_set_and_gc(&ctx_arc, &mut guard, s))
+}
+
+#[pyfunction]
+#[pyo3(name = "Interval", signature = (start, end, left_open = false, right_open = false))]
+fn py_interval(
+    start: &Bound<'_, PyAny>,
+    end: &Bound<'_, PyAny>,
+    left_open: bool,
+    right_open: bool,
+) -> PyResult<Set> {
+    let ctx_arc = if let Ok(e) = start.cast::<Expr>() {
+        Arc::clone(&e.borrow().ctx)
+    } else if let Ok(e) = end.cast::<Expr>() {
+        Arc::clone(&e.borrow().ctx)
+    } else {
+        default_ctx_arc()
+    };
+    let s_op = extract_py_operand(&ctx_arc, start)?;
+    let e_op = extract_py_operand(&ctx_arc, end)?;
+    let mut guard = ctx_arc.lock_state();
+    let sid = intern_operand(&mut guard, s_op).map_err(map_arena_err)?;
+    let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
+    let s = rsym_solvers::SymSet::interval(&guard.arena, sid, eid, left_open, right_open);
+    Ok(alloc_set_and_gc(&ctx_arc, &mut guard, s))
+}
+
+#[pyfunction]
+#[pyo3(name = "Union", signature = (*sets))]
+fn py_union(sets: &Bound<'_, PyTuple>) -> PyResult<Set> {
+    let mut acc = Set {
+        ctx: default_ctx_arc(),
+        repr: PySetRepr::EmptySet,
+    };
+    for item in sets.iter() {
+        let sr = item.cast::<Set>()?;
+        acc = acc.union(&sr.borrow())?;
+    }
+    Ok(acc)
+}
+
+#[pyfunction]
+#[pyo3(name = "Intersection", signature = (*sets))]
+fn py_intersection(sets: &Bound<'_, PyTuple>) -> PyResult<Set> {
+    if sets.is_empty() {
+        return Ok(Set {
+            ctx: default_ctx_arc(),
+            repr: PySetRepr::Complexes,
+        });
+    }
+    let first = sets.get_item(0)?;
+    let fref = first.cast::<Set>()?.borrow();
+    let mut acc = Set {
+        ctx: Arc::clone(&fref.ctx),
+        repr: PySetRepr::Complexes,
+    };
+    acc = acc.intersect(&fref)?;
+    for item in sets.iter().skip(1) {
+        let sr = item.cast::<Set>()?;
+        acc = acc.intersect(&sr.borrow())?;
+    }
+    Ok(acc)
+}
+
+#[pyfunction]
+#[pyo3(name = "Complement")]
+fn py_complement(a: &Set, b: &Set) -> PyResult<Set> {
+    a.complement(b)
+}
+
+#[pyfunction]
+#[pyo3(name = "CRootOf", signature = (poly, index, var = None))]
+fn py_crootof(poly: &Bound<'_, PyAny>, index: u32, var: Option<&Expr>) -> PyResult<Expr> {
+    if let Some(v) = var {
+        return Context {
+            inner: Arc::clone(&v.ctx),
+        }
+        .crootof(poly, index, var);
+    }
+    if let Ok(e) = poly.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .crootof(poly, index, var);
+    }
+    default_context().crootof(poly, index, var)
+}
+
+#[pyfunction]
+#[pyo3(signature = (system, *vars))]
+fn linsolve(system: &Bound<'_, PyAny>, vars: &Bound<'_, PyTuple>) -> PyResult<Set> {
+    if let Ok(first) = vars.get_item(0)
+        && let Ok(e) = first.cast::<Expr>()
+    {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .linsolve(system, vars);
+    }
+    default_context().linsolve(system, vars)
+}
+
+#[pyfunction]
+#[pyo3(signature = (poly, var = None))]
+fn roots(py: Python<'_>, poly: &Bound<'_, PyAny>, var: Option<&Expr>) -> PyResult<Py<PyDict>> {
+    if let Some(v) = var {
+        return Context {
+            inner: Arc::clone(&v.ctx),
+        }
+        .roots(py, poly, var);
+    }
+    if let Ok(e) = poly.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .roots(py, poly, var);
+    }
+    if let Ok(eq) = poly.cast::<Eq>() {
+        return Context {
+            inner: Arc::clone(&eq.borrow().ctx),
+        }
+        .roots(py, poly, var);
+    }
+    default_context().roots(py, poly, var)
+}
+
+#[pyfunction]
+#[pyo3(signature = (poly, var = None))]
+fn real_roots(poly: &Bound<'_, PyAny>, var: Option<&Expr>) -> PyResult<Vec<Expr>> {
+    if let Some(v) = var {
+        return Context {
+            inner: Arc::clone(&v.ctx),
+        }
+        .real_roots(poly, var);
+    }
+    if let Ok(e) = poly.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .real_roots(poly, var);
+    }
+    if let Ok(eq) = poly.cast::<Eq>() {
+        return Context {
+            inner: Arc::clone(&eq.borrow().ctx),
+        }
+        .real_roots(poly, var);
+    }
+    default_context().real_roots(poly, var)
+}
+
+#[pyfunction]
+#[pyo3(signature = (expr_or_eq, var = None))]
+fn solve(expr_or_eq: &Bound<'_, PyAny>, var: Option<&Expr>) -> PyResult<Vec<Expr>> {
+    if let Some(v) = var {
+        return Context {
+            inner: Arc::clone(&v.ctx),
+        }
+        .solve(expr_or_eq, var);
+    }
+    if let Ok(e) = expr_or_eq.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .solve(expr_or_eq, var);
+    }
+    if let Ok(eq) = expr_or_eq.cast::<Eq>() {
+        return Context {
+            inner: Arc::clone(&eq.borrow().ctx),
+        }
+        .solve(expr_or_eq, var);
+    }
+    default_context().solve(expr_or_eq, var)
+}
+
+#[pyfunction]
+#[pyo3(signature = (expr_or_eq, var = None, domain = None))]
+fn solveset(
+    expr_or_eq: &Bound<'_, PyAny>,
+    var: Option<&Expr>,
+    domain: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Set> {
+    if let Some(v) = var {
+        return Context {
+            inner: Arc::clone(&v.ctx),
+        }
+        .solveset(expr_or_eq, var, domain);
+    }
+    if let Ok(e) = expr_or_eq.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .solveset(expr_or_eq, var, domain);
+    }
+    if let Ok(eq) = expr_or_eq.cast::<Eq>() {
+        return Context {
+            inner: Arc::clone(&eq.borrow().ctx),
+        }
+        .solveset(expr_or_eq, var, domain);
+    }
+    default_context().solveset(expr_or_eq, var, domain)
+}
+
+#[pyfunction]
+#[pyo3(signature = (system, *vars, max_steps = rsym_polys::DEFAULT_GROEBNER_MAX_STEPS, max_basis = rsym_polys::DEFAULT_GROEBNER_MAX_BASIS))]
+fn nonlinsolve(
+    system: &Bound<'_, PyAny>,
+    vars: &Bound<'_, PyTuple>,
+    max_steps: usize,
+    max_basis: usize,
+) -> PyResult<Set> {
+    if let Ok(first) = vars.get_item(0)
+        && let Ok(e) = first.cast::<Expr>()
+    {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .nonlinsolve(system, vars, max_steps, max_basis);
+    }
+    default_context().nonlinsolve(system, vars, max_steps, max_basis)
+}
+
 #[pyfunction]
 fn expr_node_size() -> usize {
     std::mem::size_of::<ExprNode>()
@@ -5330,6 +6760,8 @@ fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CompiledExpr>()?;
     m.add_class::<Matrix>()?;
     m.add_class::<SparseMatrix>()?;
+    m.add_class::<Eq>()?;
+    m.add_class::<Set>()?;
     m.add_function(wrap_pyfunction!(default_context, m)?)?;
     m.add_function(wrap_pyfunction!(py_symbol, m)?)?;
     m.add_function(wrap_pyfunction!(symbols, m)?)?;
@@ -5390,7 +6822,22 @@ fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(collect, m)?)?;
     m.add_function(wrap_pyfunction!(exptrigsimp, m)?)?;
     m.add_function(wrap_pyfunction!(count_ops, m)?)?;
+    m.add_function(wrap_pyfunction!(py_finite_set, m)?)?;
+    m.add_function(wrap_pyfunction!(py_interval, m)?)?;
+    m.add_function(wrap_pyfunction!(py_union, m)?)?;
+    m.add_function(wrap_pyfunction!(py_intersection, m)?)?;
+    m.add_function(wrap_pyfunction!(py_complement, m)?)?;
+    m.add_function(wrap_pyfunction!(py_crootof, m)?)?;
+    m.add_function(wrap_pyfunction!(linsolve, m)?)?;
+    m.add_function(wrap_pyfunction!(roots, m)?)?;
+    m.add_function(wrap_pyfunction!(real_roots, m)?)?;
+    m.add_function(wrap_pyfunction!(solve, m)?)?;
+    m.add_function(wrap_pyfunction!(solveset, m)?)?;
+    m.add_function(wrap_pyfunction!(nonlinsolve, m)?)?;
     m.add("O", m.getattr("Order")?)?;
+    m.add("EmptySet", Set { ctx: default_ctx_arc(), repr: PySetRepr::EmptySet })?;
+    m.add("Reals", Set { ctx: default_ctx_arc(), repr: PySetRepr::Reals })?;
+    m.add("Complexes", Set { ctx: default_ctx_arc(), repr: PySetRepr::Complexes })?;
     m.add_function(wrap_pyfunction!(py_poly, m)?)?;
     m.add_function(wrap_pyfunction!(expr_node_size, m)?)?;
     m.add_function(wrap_pyfunction!(expr_meta_size, m)?)?;

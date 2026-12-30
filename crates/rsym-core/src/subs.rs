@@ -49,6 +49,9 @@ impl Arena {
                         stack.push((id, true));
                         stack.push((arg, false));
                     }
+                    ExprNode::NaryFn { op: NaryOp::RootOf, .. } => {
+                        memo.insert(id, id);
+                    }
                     ExprNode::NaryFn { args, .. } => {
                         stack.push((id, true));
                         let start = args.start as usize;
@@ -146,6 +149,7 @@ impl Arena {
                             NaryOp::AccumBounds => {
                                 self.accum_bounds(new_args[0], new_args[1])?
                             }
+                            NaryOp::RootOf => id,
                             NaryOp::User(_) => {
                                 let mark = self.scratch_args.len();
                                 self.scratch_args.extend_from_slice(&new_args);
@@ -267,6 +271,7 @@ impl Arena {
                     stack.push(exp);
                 }
                 ExprNode::UnaryFn { arg, .. } => stack.push(arg),
+                ExprNode::NaryFn { op: NaryOp::RootOf, .. } => {}
                 ExprNode::NaryFn { args, .. } => {
                     for &a in self.expr_args(args) {
                         stack.push(a);
@@ -426,6 +431,9 @@ impl Arena {
                     ExprNode::UnaryFn { arg, .. } => {
                         stack.push((id, true));
                         stack.push((arg, false));
+                    }
+                    ExprNode::NaryFn { op: NaryOp::RootOf, .. } => {
+                        memo.insert(id, id);
                     }
                     ExprNode::NaryFn { args, .. } => {
                         stack.push((id, true));
@@ -698,6 +706,7 @@ impl Arena {
                             NaryOp::AccumBounds => {
                                 self.accum_bounds(new_args[0], new_args[1])?
                             }
+                            NaryOp::RootOf => id,
                             NaryOp::User(_) => {
                                 let mark = self.scratch_args.len();
                                 self.scratch_args.extend_from_slice(&new_args);

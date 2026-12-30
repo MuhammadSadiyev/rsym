@@ -295,13 +295,21 @@ fn write_expr(arena: &Arena, id: ExprId, parent_prec: u8, out: &mut String) {
                 }
                 return;
             }
+            if matches!(op, NaryOp::RootOf) && slice.len() == 3 {
+                out.push_str("CRootOf(");
+                write_expr(arena, slice[0], 0, out);
+                out.push_str(", ");
+                write_expr(arena, slice[2], 0, out);
+                out.push(')');
+                return;
+            }
             let name = match op {
                 NaryOp::Atan2 => "atan2",
                 NaryOp::Min => "Min",
                 NaryOp::Max => "Max",
                 NaryOp::Derivative => "Derivative",
                 NaryOp::AccumBounds => "AccumBounds",
-                NaryOp::Order => unreachable!(),
+                NaryOp::Order | NaryOp::RootOf => unreachable!(),
                 NaryOp::User(_) => "Func",
             };
             out.push_str(name);

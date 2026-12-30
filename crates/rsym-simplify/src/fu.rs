@@ -1076,6 +1076,214 @@ fn split_pos_int_coeff(arena: &mut Arena, arg: ExprId) -> Result<(ExprId, ExprId
     Ok((arena.intern_int(1)?, arg))
 }
 
+/// TR10: expands angle-sum trig & hyperbolic functions on 2..=4 additive terms:
+/// - `sin(a + b) -> sin(a)*cos(b) + cos(a)*sin(b)`
+/// - `cos(a + b) -> cos(a)*cos(b) - sin(a)*sin(b)`
+/// - `tan(a + b) -> (tan(a) + tan(b)) / (1 - tan(a)*tan(b))`
+/// - `sinh/cosh/tanh` hyperbolic analogs.
+pub fn tr10(arena: &mut Arena, root: ExprId) -> Result<ExprId, SimplifyError> {
+    bottom_up(arena, root, |a, id| {
+        let ExprNode::UnaryFn { op, arg } = *a.node(id) else {
+            return Ok(id);
+        };
+        if !matches!(
+            op,
+            UnaryOp::Sin
+                | UnaryOp::Cos
+                | UnaryOp::Tan
+                | UnaryOp::Sinh
+                | UnaryOp::Cosh
+                | UnaryOp::Tanh
+        ) {
+            return Ok(id);
+        }
+        let ExprNode::Add { coeff, terms } = *a.node(arg) else {
+            return Ok(id);
+        };
+        let ts = a.add_terms(terms).to_vec();
+        let total = ts.len() + usize::from(!num::is_any_zero(a, coeff));
+        if !(2..=4).contains(&total) {
+            return Ok(id);
+        }
+        let mut parts = Vec::with_capacity(total);
+        if !num::is_any_zero(a, coeff) {
+            parts.push(coeff);
+        }
+        for t in ts {
+            parts.push(a.mul(t.coeff, t.term)?);
+        }
+        expand_trig_sum(a, op, &parts)
+    })
+}
+
+fn expand_trig_sum(arena: &mut Arena, op: UnaryOp, parts: &[ExprId]) -> Result<ExprId, SimplifyError> {
+    if parts.len() == 1 {
+        return Ok(arena.unary_fn(op, parts[0])?);
+    }
+    let a = parts[0];
+    let b = if parts.len() == 2 {
+        parts[1]
+    } else {
+        arena.add_many(&parts[1..])?
+    };
+    let one = arena.intern_int(1)?;
+    match op {
+        UnaryOp::Sin => {
+            let sa = arena.sin(a)?;
+            let ca = arena.cos(a)?;
+            let sb = expand_trig_sum(arena, UnaryOp::Sin, &parts[1..])?;
+            let cb = expand_trig_sum(arena, UnaryOp::Cos, &parts[1..])?;
+            let t1 = arena.mul(sa, cb)?;
+            let t2 = arena.mul(ca, sb)?;
+            Ok(arena.add(t1, t2)?)
+        }
+        UnaryOp::Cos => {
+            let sa = arena.sin(a)?;
+            let ca = arena.cos(a)?;
+            let sb = expand_trig_sum(arena, UnaryOp::Sin, &parts[1..])?;
+            let cb = expand_trig_sum(arena, UnaryOp::Cos, &parts[1..])?;
+            let t1 = arena.mul(ca, cb)?;
+            let t2 = arena.mul(sa, sb)?;
+            Ok(arena.sub(t1, t2)?)
+        }
+        UnaryOp::Tan => {
+            let ta = arena.tan(a)?;
+            let tb = expand_trig_sum(arena, UnaryOp::Tan, &parts[1..])?;
+            let num = arena.add(ta, tb)?;
+            let prod = arena.mul(ta, tb)?;
+            let den = arena.sub(one, prod)?;
+            Ok(arena.div(num, den)?)
+        }
+        UnaryOp::Sinh => {
+            let sa = arena.sinh(a)?;
+            let ca = arena.cosh(a)?;
+            let sb = expand_trig_sum(arena, UnaryOp::Sinh, &parts[1..])?;
+            let cb = expand_trig_sum(arena, UnaryOp::Cosh, &parts[1..])?;
+            let t1 = arena.mul(sa, cb)?;
+            let t2 = arena.mul(ca, sb)?;
+            Ok(arena.add(t1, t2)?)
+        }
+        UnaryOp::Cosh => {
+            let sa = arena.sinh(a)?;
+            let ca = arena.cosh(a)?;
+            let sb = expand_trig_sum(arena, UnaryOp::Sinh, &parts[1..])?;
+            let cb = expand_trig_sum(arena, UnaryOp::Cosh, &parts[1..])?;
+            let t1 = arena.mul(ca, cb)?;
+            let t2 = arena.mul(sa, sb)?;
+            Ok(arena.add(t1, t2)?)
+        }
+        UnaryOp::Tanh => {
+            let ta = arena.tanh(a)?;
+            let tb = expand_trig_sum(arena, UnaryOp::Tanh, &parts[1..])?;
+            let num = arena.add(ta, tb)?;
+            let prod = arena.mul(ta, tb)?;
+            let den = arena.add(one, prod)?;
+            let _ = b;
+            Ok(arena.div(num, den)?)
+        }
+        _ => {
+            let s = arena.add_many(parts)?;
+            Ok(arena.unary_fn(op, s)?)
+        }
+    }
+}
+
+/// If `arg` has a common integer factor `2`, returns `Some(arg / 2)`.
+fn extract_half_if_even(arena: &mut Arena, arg: ExprId) -> Result<Option<ExprId>, SimplifyError> {
+    let two = arena.intern_int(2)?;
+    match *arena.node(arg) {
+        ExprNode::Mul {
+            coeff,
+            comm,
+            noncomm,
+        } if noncomm.is_empty() => {
+            if let Some(k) = num::as_i64(arena, coeff)
+                && k != 0
+                && k % 2 == 0
+            {
+                let half_c = arena.intern_int(k / 2)?;
+                let mut parts = vec![half_c];
+                for p in arena.pow_terms(comm).to_vec() {
+                    parts.push(if num::is_exact_one(arena, p.exp) {
+                        p.base
+                    } else {
+                        arena.pow(p.base, p.exp)?
+                    });
+                }
+                return Ok(Some(arena.mul_many(&parts)?));
+            }
+            Ok(None)
+        }
+        ExprNode::Add { coeff, terms } => {
+            if !num::is_any_zero(arena, coeff) {
+                let Some(kc) = num::as_i64(arena, coeff) else {
+                    return Ok(None);
+                };
+                if kc % 2 != 0 {
+                    return Ok(None);
+                }
+            }
+            let ts = arena.add_terms(terms).to_vec();
+            for t in &ts {
+                let Some(kt) = num::as_i64(arena, t.coeff) else {
+                    return Ok(None);
+                };
+                if kt % 2 != 0 {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(arena.div(arg, two)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// TR11: double-angle reduction for `sin(2*u)`, `cos(2*u)`, `sinh(2*u)`, `cosh(2*u)`.
+pub fn tr11(arena: &mut Arena, root: ExprId) -> Result<ExprId, SimplifyError> {
+    bottom_up(arena, root, |a, id| {
+        let ExprNode::UnaryFn { op, arg } = *a.node(id) else {
+            return Ok(id);
+        };
+        if !matches!(
+            op,
+            UnaryOp::Sin | UnaryOp::Cos | UnaryOp::Sinh | UnaryOp::Cosh
+        ) {
+            return Ok(id);
+        }
+        let Some(u) = extract_half_if_even(a, arg)? else {
+            return Ok(id);
+        };
+        let two = a.intern_int(2)?;
+        match op {
+            UnaryOp::Sin => {
+                let s = a.sin(u)?;
+                let c = a.cos(u)?;
+                Ok(a.mul_many(&[two, s, c])?)
+            }
+            UnaryOp::Cos => {
+                let c = a.cos(u)?;
+                let s = a.sin(u)?;
+                let c2 = a.pow(c, two)?;
+                let s2 = a.pow(s, two)?;
+                Ok(a.sub(c2, s2)?)
+            }
+            UnaryOp::Sinh => {
+                let s = a.sinh(u)?;
+                let c = a.cosh(u)?;
+                Ok(a.mul_many(&[two, s, c])?)
+            }
+            UnaryOp::Cosh => {
+                let c = a.cosh(u)?;
+                let s = a.sinh(u)?;
+                let c2 = a.pow(c, two)?;
+                let s2 = a.pow(s, two)?;
+                Ok(a.add(c2, s2)?)
+            }
+            _ => Ok(id),
+        }
+    })
+}
+
 /// Cost-guided Fu–Zhong–Zeng (2006) trigonometric & hyperbolic simplifier.
 pub fn trigsimp(arena: &mut Arena, root: ExprId) -> Result<ExprId, SimplifyError> {
     if !has_trig_or_hyp(arena, root) {
@@ -1135,7 +1343,40 @@ pub fn trigsimp(arena: &mut Arena, root: ExprId) -> Result<ExprId, SimplifyError
             update_best(arena, c_r2i, &mut best, &mut best_m);
         }
 
-        // Candidate 8: Direct `TR2i` + `TR10i` + `TR11i` on expanded form.
+        // Candidate 8: Cost-gated `TR11` (double-angle) and `TR10` (angle-sum expansion).
+        // Only runs `expand`/`cancel`/`TR5`/`TR6` when `TR11`/`TR10` actually rewrote something.
+        if best == start {
+            let c_tr11 = tr11(arena, start)?;
+            if c_tr11 != start {
+                update_best(arena, c_tr11, &mut best, &mut best_m);
+                if let Ok(c_rat) = expr_cancel(arena, c_tr11) {
+                    update_best(arena, c_rat, &mut best, &mut best_m);
+                }
+                let c_11_5 = tr56_expanded(arena, c_tr11, false)?;
+                update_best(arena, c_11_5, &mut best, &mut best_m);
+                let c_11_6 = tr56_expanded(arena, c_tr11, true)?;
+                update_best(arena, c_11_6, &mut best, &mut best_m);
+                let c_11_ex = expand(arena, c_tr11)?;
+                update_best(arena, c_11_ex, &mut best, &mut best_m);
+            }
+            if best == start {
+                let c_tr10 = tr10(arena, start)?;
+                if c_tr10 != start {
+                    update_best(arena, c_tr10, &mut best, &mut best_m);
+                    if let Ok(c_rat) = expr_cancel(arena, c_tr10) {
+                        update_best(arena, c_rat, &mut best, &mut best_m);
+                    }
+                    let c_10_ex = expand(arena, c_tr10)?;
+                    update_best(arena, c_10_ex, &mut best, &mut best_m);
+                    let c_10_5 = tr56_expanded(arena, c_tr10, false)?;
+                    update_best(arena, c_10_5, &mut best, &mut best_m);
+                    let c_10_6 = tr56_expanded(arena, c_tr10, true)?;
+                    update_best(arena, c_10_6, &mut best, &mut best_m);
+                }
+            }
+        }
+
+        // Candidate 9: Direct `TR2i` + `TR10i` + `TR11i` on expanded form.
         if best == start {
             let ex = expand(arena, start)?;
             let c_ex_5 = tr56_expanded(arena, ex, false)?;

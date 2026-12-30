@@ -6,7 +6,9 @@ use rsym_polys::{expand, expr_factor};
 use crate::algebraic::{
     PowCombine, exptrigsimp, logcombine, powdenest, powsimp, radsimp, ratsimp,
 };
-use crate::cost::{count_ops, has_exp_or_hyp, has_sqrt_in_denom, has_trig_or_hyp, simplify_cost};
+use crate::cost::{
+    count_ops, has_exp_or_hyp, has_i_in_denom, has_sqrt_in_denom, has_trig_or_hyp, simplify_cost,
+};
 use crate::error::SimplifyError;
 use crate::fu::trigsimp;
 
@@ -93,8 +95,8 @@ pub fn simplify(
             take_if_better(arena, c, orig_ops, &mut best, &mut best_cost);
         }
 
-        // 6. Denominator radical rationalization.
-        if has_sqrt_in_denom(arena, best)
+        // 6. Denominator radical & complex-unit rationalization.
+        if (has_sqrt_in_denom(arena, best) || has_i_in_denom(arena, best))
             && let Ok(c) = radsimp(arena, best)
         {
             take_if_better(arena, c, orig_ops, &mut best, &mut best_cost);

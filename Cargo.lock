@@ -618,6 +618,7 @@ dependencies = [
  "rsym-matrices",
  "rsym-polys",
  "rsym-simplify",
+ "rsym-solvers",
  "rustc-hash",
 ]
 
@@ -629,6 +630,19 @@ dependencies = [
  "dashu-ratio",
  "rsym-core",
  "rsym-polys",
+ "rustc-hash",
+]
+
+[[package]]
+name = "rsym-solvers"
+version = "0.1.0"
+dependencies = [
+ "dashu-int",
+ "dashu-ratio",
+ "rsym-core",
+ "rsym-matrices",
+ "rsym-polys",
+ "rsym-simplify",
  "rustc-hash",
 ]
 

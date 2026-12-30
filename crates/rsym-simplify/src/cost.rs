@@ -345,6 +345,77 @@ pub fn contains_sqrt(arena: &Arena, root: ExprId) -> bool {
     false
 }
 
+/// Returns `true` if `root` contains `Const(MathConst::I)` inside an additive/multiplicative expression.
+pub fn contains_i(arena: &Arena, root: ExprId) -> bool {
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match *arena.node(id) {
+            ExprNode::Const(rsym_core::MathConst::I) => return true,
+            ExprNode::Mul { comm, .. } => {
+                for p in arena.pow_terms(comm) {
+                    stack.push(p.base);
+                }
+            }
+            ExprNode::Add { terms, .. } => {
+                for t in arena.add_terms(terms) {
+                    stack.push(t.term);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns `true` if `root` contains any `Pow(base, neg_exp)` where `base` contains `I`.
+pub fn has_i_in_denom(arena: &Arena, root: ExprId) -> bool {
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match *arena.node(id) {
+            ExprNode::Pow { base, exp } => {
+                if num::is_negative_num(arena, exp) && contains_i(arena, base) {
+                    return true;
+                }
+                stack.push(base);
+                stack.push(exp);
+            }
+            ExprNode::Mul {
+                coeff,
+                comm,
+                noncomm,
+            } => {
+                stack.push(coeff);
+                for p in arena.pow_terms(comm) {
+                    if num::is_negative_num(arena, p.exp) && contains_i(arena, p.base) {
+                        return true;
+                    }
+                    stack.push(p.base);
+                    stack.push(p.exp);
+                }
+                stack.extend_from_slice(arena.expr_args(noncomm));
+            }
+            ExprNode::Add { coeff, terms } => {
+                stack.push(coeff);
+                for t in arena.add_terms(terms) {
+                    stack.push(t.term);
+                }
+            }
+            ExprNode::UnaryFn { arg, .. } => stack.push(arg),
+            ExprNode::NaryFn { args, .. } => stack.extend_from_slice(arena.expr_args(args)),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Returns `true` if `root` contains `exp(...)`, `sinh(...)`, or `cosh(...)`.
 pub fn has_exp_or_hyp(arena: &Arena, root: ExprId) -> bool {
     let mut visited = FxHashSet::default();

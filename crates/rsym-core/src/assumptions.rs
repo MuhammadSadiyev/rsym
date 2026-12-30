@@ -509,6 +509,10 @@ impl Arena {
         match *self.node(id) {
             ExprNode::Const(c) => TriBool::from_bool(!c.is_nonfinite()),
             ExprNode::Symbol(sid) => self.symbol_data(sid).assumptions.finite(),
+            ExprNode::NaryFn {
+                op: crate::node::NaryOp::RootOf,
+                ..
+            } => TriBool::True,
             _ => TriBool::from_bool(!self.meta(id).has_nonfinite()),
         }
     }

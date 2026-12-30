@@ -17,7 +17,7 @@ pub use algebraic::{
 };
 pub use cost::{count_ops, simplify_cost, trig_measure};
 pub use error::SimplifyError;
-pub use fu::{tr2, tr2i, tr5, tr6, tr7, tr10i, tr11i, tr12i, trigsimp, trmorrie};
+pub use fu::{tr2, tr2i, tr5, tr6, tr7, tr10, tr10i, tr11, tr11i, tr12i, trigsimp, trmorrie};
 pub use simplify::{SimplifyConfig, simplify};
 
 #[cfg(test)]
@@ -36,6 +36,11 @@ mod tests {
             ("cos(x)*cos(2*x)*cos(4*x)", "sin(8*x)/(8*sin(x))"),
             ("sin(x)*cos(x)*cos(2*x)*cos(4*x)", "sin(8*x)/8"),
             ("cosh(x)**2 - sinh(x)**2", "1"),
+            ("cos(2*x) + 2*sin(x)**2", "1"),
+            ("sin(2*x)/(2*sin(x)*cos(x))", "1"),
+            ("sin(x + y) - sin(x)*cos(y) - cos(x)*sin(y)", "0"),
+            ("cos(2*x) - 2*cos(x)**2", "-1"),
+            ("cosh(2*x) - 2*sinh(x)**2", "1"),
         ];
         for (src, want_s) in cases {
             let e = parser::parse_expr(&mut arena, src).unwrap();

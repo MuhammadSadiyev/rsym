@@ -78,6 +78,9 @@ impl Arena {
                         stack.push((id, true));
                         stack.push((arg, false));
                     }
+                    ExprNode::NaryFn { op: NaryOp::RootOf, .. } => {
+                        dep_done.insert(id, false);
+                    }
                     ExprNode::NaryFn { args, .. } => {
                         stack.push((id, true));
                         for &a in self.expr_args(args) {
@@ -172,6 +175,9 @@ impl Arena {
                     ExprNode::UnaryFn { arg, .. } => {
                         stack.push((id, true));
                         stack.push((arg, false));
+                    }
+                    ExprNode::NaryFn { op: NaryOp::RootOf, .. } => {
+                        memo.insert(id, zero);
                     }
                     ExprNode::NaryFn { args, .. } => {
                         stack.push((id, true));
@@ -326,6 +332,7 @@ impl Arena {
                             let den_expr = self.add(x2, y2)?;
                             self.div(num_expr, den_expr)?
                         }
+                        NaryOp::RootOf => zero,
                         _ => self.derivative(id, &[var])?,
                     }
                 }

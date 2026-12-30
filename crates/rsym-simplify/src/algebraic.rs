@@ -8,7 +8,7 @@ use rsym_polys::multi::rational::split_fraction;
 use rsym_polys::{expand, expr_cancel, expr_together};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::cost::contains_sqrt;
+use crate::cost::{contains_i, contains_sqrt};
 use crate::error::SimplifyError;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -495,13 +495,80 @@ fn split_by_sqrt(
     Ok(Some((a, b)))
 }
 
-/// Rationalizes denominators containing up to 3 distinct square-root atoms.
+/// Splits `expr` into `(A, B)` such that `expr = A + B * I` (returning `None` if `I` absent).
+fn split_by_i(arena: &mut Arena, expr: ExprId) -> Result<Option<(ExprId, ExprId)>, SimplifyError> {
+    let i_unit = arena.intern_const(MathConst::I)?;
+    let ex = expand(arena, expr)?;
+    let mut a_parts = Vec::new();
+    let mut b_parts = Vec::new();
+
+    let mut items = Vec::new();
+    if let ExprNode::Add { coeff, terms } = *arena.node(ex) {
+        if !num::is_any_zero(arena, coeff) {
+            items.push(coeff);
+        }
+        for t in arena.add_terms(terms).to_vec() {
+            items.push(arena.mul(t.coeff, t.term)?);
+        }
+    } else {
+        items.push(ex);
+    }
+
+    for item in items {
+        if item == i_unit {
+            b_parts.push(arena.intern_int(1)?);
+            continue;
+        }
+        if let ExprNode::Mul {
+            coeff,
+            comm,
+            noncomm,
+        } = *arena.node(item)
+            && noncomm.is_empty()
+        {
+            let pts = arena.pow_terms(comm).to_vec();
+            let mut matched = false;
+            let mut rest = vec![coeff];
+            for p in pts {
+                if p.base == i_unit && num::is_exact_one(arena, p.exp) {
+                    matched = true;
+                } else {
+                    rest.push(if num::is_exact_one(arena, p.exp) {
+                        p.base
+                    } else {
+                        arena.pow(p.base, p.exp)?
+                    });
+                }
+            }
+            if matched {
+                b_parts.push(arena.mul_many(&rest)?);
+                continue;
+            }
+        }
+        a_parts.push(item);
+    }
+
+    if b_parts.is_empty() {
+        return Ok(None);
+    }
+    let a = if a_parts.is_empty() {
+        arena.intern_int(0)?
+    } else {
+        arena.add_many(&a_parts)?
+    };
+    let b = arena.add_many(&b_parts)?;
+    Ok(Some((a, b)))
+}
+
+/// Rationalizes denominators containing up to 3 distinct square-root atoms and/or `I`.
 pub fn radsimp(arena: &mut Arena, root: ExprId) -> Result<ExprId, SimplifyError> {
-    if !contains_sqrt(arena, root) {
+    if !contains_sqrt(arena, root) && !contains_i(arena, root) {
         return Ok(root);
     }
     let (mut num_e, mut den_e) = split_fraction(arena, root)?;
-    if num::is_exact_one(arena, den_e) || !contains_sqrt(arena, den_e) {
+    if num::is_exact_one(arena, den_e)
+        || (!contains_sqrt(arena, den_e) && !contains_i(arena, den_e))
+    {
         return Ok(root);
     }
     let two = arena.intern_int(2)?;
@@ -532,6 +599,44 @@ pub fn radsimp(arena: &mut Arena, root: ExprId) -> Result<ExprId, SimplifyError>
         let new_num_ex = expand(arena, new_num_raw)?;
         num_e = powsimp(arena, new_num_ex, PowCombine::Base, false)?;
         den_e = new_den;
+    }
+    // Also rationalize complex denominators `a + b*I` -> `(a - b*I) / (a^2 + b^2)`.
+    if contains_i(arena, den_e)
+        && let Some((a, b)) = split_by_i(arena, den_e)?
+    {
+        let i_unit = arena.intern_const(MathConst::I)?;
+        let nb = arena.neg(b)?;
+        let nbi = arena.mul(nb, i_unit)?;
+        let conj = arena.add(a, nbi)?;
+        let a2 = arena.pow(a, two)?;
+        let b2 = arena.pow(b, two)?;
+        let new_den_raw = arena.add(a2, b2)?;
+        let new_den = expand(arena, new_den_raw)?;
+        if !num::is_any_zero(arena, new_den) {
+            let new_num_raw = arena.mul(num_e, conj)?;
+            num_e = expand(arena, new_num_raw)?;
+            den_e = new_den;
+            // Re-run sqrt rationalization if expanding `a^2 + b^2` left a single sqrt.
+            if contains_sqrt(arena, den_e)
+                && let Some(radicand) = find_sqrt_radicand(arena, den_e)
+                && let Some((ra, rb)) = split_by_sqrt(arena, den_e, radicand)?
+            {
+                let rad = arena.pow(radicand, half)?;
+                let nrb = arena.neg(rb)?;
+                let nrbr = arena.mul(nrb, rad)?;
+                let rconj = arena.add(ra, nrbr)?;
+                let ra2 = arena.pow(ra, two)?;
+                let rb2 = arena.pow(rb, two)?;
+                let rb2r = arena.mul(rb2, radicand)?;
+                let rd_raw = arena.sub(ra2, rb2r)?;
+                let rd = expand(arena, rd_raw)?;
+                if !num::is_any_zero(arena, rd) {
+                    let nn_raw = arena.mul(num_e, rconj)?;
+                    num_e = expand(arena, nn_raw)?;
+                    den_e = rd;
+                }
+            }
+        }
     }
     let q = arena.div(num_e, den_e)?;
     let qc = expr_cancel(arena, q).unwrap_or(q);
