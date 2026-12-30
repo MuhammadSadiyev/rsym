@@ -1,0 +1,11 @@
+[package]
+name = "rsym-simplify"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dashu-int.workspace = true
+dashu-ratio.workspace = true
+rsym-core = { path = "../rsym-core" }
+rsym-polys = { path = "../rsym-polys" }
+rustc-hash.workspace = true

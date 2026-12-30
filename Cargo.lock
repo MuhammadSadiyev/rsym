@@ -617,6 +617,18 @@ dependencies = [
  "rsym-core",
  "rsym-matrices",
  "rsym-polys",
+ "rsym-simplify",
+ "rustc-hash",
+]
+
+[[package]]
+name = "rsym-simplify"
+version = "0.1.0"
+dependencies = [
+ "dashu-int",
+ "dashu-ratio",
+ "rsym-core",
+ "rsym-polys",
  "rustc-hash",
 ]
 

@@ -20,3 +20,4 @@ rsym-core = { path = "../rsym-core" }
 rsym-polys = { path = "../rsym-polys" }
 rsym-matrices = { path = "../rsym-matrices" }
 rsym-calculus = { path = "../rsym-calculus" }
+rsym-simplify = { path = "../rsym-simplify" }
