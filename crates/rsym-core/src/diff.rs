@@ -30,19 +30,26 @@ impl Arena {
         Ok(cur)
     }
 
-    /// Differentiates `root` with respect to symbol `var` using two iterative passes:
-    /// 1. Dependency set (`depends`) marking sub-DAGs containing `var`.
-    /// 2. Post-order memoized differentiation skipping all independent sub-DAGs in `O(1)`.
+    /// Differentiates `root` with respect to symbol `var` using shared-DAG memoization.
     pub fn diff(&mut self, root: ExprId, var: ExprId) -> Result<ExprId, ArenaError> {
+        Ok(self.diff_many(&[root], var)?[0])
+    }
+
+    /// Differentiates multiple `roots` with respect to `var`, sharing both dependency
+    /// analysis and differentiation memo tables across the entire DAG (`O(|V|)` total).
+    pub fn diff_many(&mut self, roots: &[ExprId], var: ExprId) -> Result<Vec<ExprId>, ArenaError> {
         if !matches!(self.node(var), ExprNode::Symbol(_)) {
             return Err(ArenaError::InvalidArgument(
                 "diff variable must be a Symbol".into(),
             ));
         }
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        // Pass 1: iterative dependency analysis.
+        // Pass 1: iterative dependency analysis across all roots.
         let mut dep_done: FxHashMap<ExprId, bool> = FxHashMap::default();
-        let mut stack: Vec<(ExprId, bool)> = vec![(root, false)];
+        let mut stack: Vec<(ExprId, bool)> = roots.iter().map(|&r| (r, false)).collect();
         while let Some((id, visited)) = stack.pop() {
             if dep_done.contains_key(&id) {
                 continue;
@@ -119,8 +126,9 @@ impl Arena {
             dep_done.insert(id, dep);
         }
 
-        if !dep_done[&root] {
-            return self.intern_int(0);
+        let zero = self.intern_int(0)?;
+        if roots.iter().all(|r| !dep_done[r]) {
+            return Ok(vec![zero; roots.len()]);
         }
 
         let depends: FxHashSet<ExprId> = dep_done
@@ -128,10 +136,14 @@ impl Arena {
             .filter_map(|(k, v)| if v { Some(k) } else { None })
             .collect();
 
-        // Pass 2: iterative post-order DAG differentiation with memoization.
+        // Pass 2: iterative post-order DAG differentiation with shared memoization.
         let mut memo: FxHashMap<ExprId, ExprId> = FxHashMap::default();
-        let mut stack: Vec<(ExprId, bool)> = vec![(root, false)];
-        let zero = self.intern_int(0)?;
+        let mut stack: Vec<(ExprId, bool)> = roots
+            .iter()
+            .copied()
+            .filter(|r| depends.contains(r))
+            .map(|r| (r, false))
+            .collect();
         let one = self.intern_int(1)?;
 
         while let Some((id, visited)) = stack.pop() {
@@ -323,7 +335,10 @@ impl Arena {
             memo.insert(id, d_id);
         }
 
-        Ok(memo[&root])
+        Ok(roots
+            .iter()
+            .map(|r| memo.get(r).copied().unwrap_or(zero))
+            .collect())
     }
 
     fn diff_pow_parts(

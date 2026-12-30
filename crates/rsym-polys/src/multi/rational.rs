@@ -378,7 +378,7 @@ pub fn expr_factor(arena: &mut Arena, expr: ExprId) -> Result<ExprId, PolyError>
 }
 
 /// Recursively collects `expr` into an exact rational fraction `(num, den)` over `Arena`.
-fn split_fraction(arena: &mut Arena, expr: ExprId) -> Result<(ExprId, ExprId), PolyError> {
+pub fn split_fraction(arena: &mut Arena, expr: ExprId) -> Result<(ExprId, ExprId), PolyError> {
     let one = arena.intern_int(1)?;
     match *arena.node(expr) {
         ExprNode::Rat { num: n, den: d } => {

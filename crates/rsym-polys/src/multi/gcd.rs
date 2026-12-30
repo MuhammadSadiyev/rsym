@@ -21,6 +21,120 @@ const MAX_EVAL_POINTS: u64 = 100_000;
 /// Cauchy-bound safety margin added to `2 * min_norm` in `gcd_heu_multi`.
 const HEU_MARGIN: u32 = 29;
 
+/// Evaluates `poly` mod `p` at `x_u = alphas[u]` for all `u != main_var`, storing dense
+/// coefficients of `x_{main_var}` in `out` (length `deg + 1`).
+fn eval_poly_mod_p_into(
+    poly: &PolyZZ,
+    main_var: usize,
+    common: &[usize],
+    pows: &[Vec<u64>],
+    p: u64,
+    exps: &mut [u32],
+    out: &mut [u64],
+) {
+    out.fill(0);
+    let p_i64 = p as i64;
+    for i in 0..poly.len() {
+        poly.monoms.unpack_into(i, poly.nvars, poly.order, exps);
+        let mut val = match &poly.coeffs {
+            crate::poly_zz::CoeffStorageZZ::Small(v) => v[i].rem_euclid(p_i64) as u64,
+            crate::poly_zz::CoeffStorageZZ::Big(v) => ibig_mod_u64(&v[i], p),
+        };
+        if val == 0 {
+            continue;
+        }
+        for &u in common {
+            if u != main_var {
+                let e = exps[u] as usize;
+                if e != 0 {
+                    val = mod_mul(val, pows[u][e], p);
+                }
+            }
+        }
+        let d = exps[main_var] as usize;
+        let mut sum = out[d] + val;
+        if sum >= p {
+            sum -= p;
+        }
+        out[d] = sum;
+    }
+}
+
+/// Exact modular coprimality certificate for primitive multivariate `PolyZZ` (`active == common`).
+///
+/// For every `v in common`, checks whether a deterministic evaluation point mod `p = 2^31 - 1`
+/// preserves both `deg_v(fa)` and `deg_v(gb)` and yields a univariate GCD of degree `0`.
+/// If true for all `v in common`, no non-constant common factor can exist (100% exact).
+fn is_coprime_modular_fast(fa: &PolyZZ, gb: &PolyZZ, common: &[usize]) -> bool {
+    const P: u64 = 2_147_483_647; // 2^31 - 1
+    let nvars = fa.nvars;
+    let mut max_degs = vec![0usize; nvars];
+    let mut deg_a = vec![0usize; nvars];
+    let mut deg_b = vec![0usize; nvars];
+    for &v in common {
+        let da = fa.degree_in(v) as usize;
+        let db = gb.degree_in(v) as usize;
+        deg_a[v] = da;
+        deg_b[v] = db;
+        max_degs[v] = da.max(db);
+    }
+
+    let mut exps = vec![0u32; nvars];
+    let mut pows: Vec<Vec<u64>> = (0..nvars)
+        .map(|u| Vec::with_capacity(max_degs[u] + 1))
+        .collect();
+    let mut ca = Vec::new();
+    let mut cb = Vec::new();
+
+    for &v in common {
+        let da = deg_a[v];
+        let db = deg_b[v];
+        ca.resize(da + 1, 0);
+        cb.resize(db + 1, 0);
+        let mut proved_v = false;
+
+        for trial in 0..4u64 {
+            for &u in common {
+                if u == v {
+                    continue;
+                }
+                let raw = ((trial + 1) * 17 + (u as u64 + 1) * 31 + (v as u64) * 13 + 7) % P;
+                let alpha = if raw == 0 { 1 } else { raw };
+                let tab = &mut pows[u];
+                tab.clear();
+                let mut cur = 1u64;
+                tab.push(cur);
+                for _ in 1..=max_degs[u] {
+                    cur = mod_mul(cur, alpha, P);
+                    tab.push(cur);
+                }
+            }
+
+            eval_poly_mod_p_into(fa, v, common, &pows, P, &mut exps, &mut ca);
+            if ca[da] == 0 {
+                continue;
+            }
+            eval_poly_mod_p_into(gb, v, common, &pows, P, &mut exps, &mut cb);
+            if cb[db] == 0 {
+                continue;
+            }
+
+            let ua = DupFp::from_vec(P, ca.clone());
+            let ub = DupFp::from_vec(P, cb.clone());
+            if ua.gcd(&ub).degree() > 0 {
+                return false;
+            }
+            proved_v = true;
+            break;
+        }
+
+        if !proved_v {
+            return false;
+        }
+    }
+    true
+}
+
 /// Heuristic multivariate GCD fast-path (Char–Geddes–Gonnet recursive substitution).
 fn gcd_heu_multi(fa: &PolyZZ, gb: &PolyZZ, active: &[usize]) -> Option<PolyZZ> {
     if active.len() < 2 {
@@ -1096,6 +1210,9 @@ impl PolyZZ {
             return PolyZZ::from_dup_zz(&g, self.nvars, v, self.order).scale_ibig(&c_int);
         }
 
+        if is_coprime_modular_fast(&fa, &gb, &common) {
+            return PolyZZ::from_ibig(self.nvars, self.order, c_int);
+        }
         if let Some(h) = gcd_heu_multi(&fa, &gb, &common) {
             return h.scale_ibig(&c_int);
         }
@@ -1302,5 +1419,39 @@ mod tests {
         let f = c.mul(&a);
         let g = c.mul(&b);
         assert_eq!(gcd_modular_multi(&f, &g, &[0, 1]), c);
+    }
+
+    #[test]
+    fn coprime_modular_fast_exactness() {
+        let ord = MonomialOrder::Grevlex;
+        let x = PolyZZ::from_var(3, ord, 0);
+        let y = PolyZZ::from_var(3, ord, 1);
+        let z = PolyZZ::from_var(3, ord, 2);
+        let one = PolyZZ::one(3, ord);
+
+        // Coprime 3-var polynomials -> certificate must return true.
+        let p1 = x.pow(2).add(&y.mul(&z)).add(&one);
+        let p2 = y.pow(2).sub(&x.mul(&z)).add(&PolyZZ::from_i64(3, ord, 2));
+        assert!(is_coprime_modular_fast(&p1, &p2, &[0, 1, 2]));
+        assert_eq!(p1.gcd(&p2), one);
+
+        // Common factor depending ONLY on `y` -> certificate must return false, gcd == y + 1.
+        let cy = y.add(&one);
+        let q1 = cy.mul(&x.add(&z));
+        let q2 = cy.mul(&x.sub(&z));
+        assert!(!is_coprime_modular_fast(&q1, &q2, &[0, 1, 2]));
+        assert_eq!(q1.gcd(&q2), cy);
+
+        // Integer content must be preserved even when primitive parts are coprime.
+        let two = PolyZZ::from_i64(3, ord, 2);
+        let c_a = x.add(&y).scale_ibig(&IBig::from(2));
+        let c_b = x.sub(&y).scale_ibig(&IBig::from(2));
+        assert_eq!(c_a.gcd(&c_b), two);
+
+        // Univariate common factor `y` across two variables must never be missed.
+        let u1 = y.mul(&x.add(&one));
+        let u2 = y.mul(&x.add(&two));
+        assert!(!is_coprime_modular_fast(&u1, &u2, &[0, 1]));
+        assert_eq!(u1.gcd(&u2), y);
     }
 }

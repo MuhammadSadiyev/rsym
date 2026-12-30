@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/rsym-core",
     "crates/rsym-polys",
+    "crates/rsym-matrices",
     "crates/rsym-py",
 ]
 
