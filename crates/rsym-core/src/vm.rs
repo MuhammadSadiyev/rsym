@@ -804,6 +804,7 @@ impl Arena {
                         | NaryOp::AccumBounds
                         | NaryOp::RootOf
                         | NaryOp::Integral
+                        | NaryOp::Subs
                         | NaryOp::User(_) => {
                             return Err(ArenaError::InvalidArgument(
                                 "cannot compile unevaluated Derivative, Order, AccumBounds, RootOf, Integral, or user function".into(),
@@ -916,6 +917,7 @@ impl Arena {
                             | NaryOp::AccumBounds
                             | NaryOp::RootOf
                             | NaryOp::Integral
+                            | NaryOp::Subs
                             | NaryOp::User(_) => unreachable!(),
                         }
                     }

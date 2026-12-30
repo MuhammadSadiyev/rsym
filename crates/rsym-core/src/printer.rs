@@ -321,14 +321,28 @@ fn write_expr(arena: &Arena, id: ExprId, parent_prec: u8, out: &mut String) {
                 out.push(')');
                 return;
             }
+            if let NaryOp::User(fid) = op {
+                out.push_str(arena.func_name(fid));
+                out.push('(');
+                for (i, &a) in slice.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_expr(arena, a, 0, out);
+                }
+                out.push(')');
+                return;
+            }
             let name = match op {
                 NaryOp::Atan2 => "atan2",
                 NaryOp::Min => "Min",
                 NaryOp::Max => "Max",
                 NaryOp::Derivative => "Derivative",
                 NaryOp::AccumBounds => "AccumBounds",
-                NaryOp::Order | NaryOp::RootOf | NaryOp::Integral => unreachable!(),
-                NaryOp::User(_) => "Func",
+                NaryOp::Subs => "Subs",
+                NaryOp::Order | NaryOp::RootOf | NaryOp::Integral | NaryOp::User(_) => {
+                    unreachable!()
+                }
             };
             out.push_str(name);
             out.push('(');

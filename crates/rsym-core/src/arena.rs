@@ -10,7 +10,8 @@ use crate::assumptions::AssumptionBits;
 use crate::error::ArenaError;
 use crate::node::{
     AddTerm, BigIntId, BigRatId, ExprId, ExprMeta, ExprNode, FLAG_ATOM, FLAG_COMMUTATIVE,
-    FLAG_HAS_FLOAT, FLAG_HAS_NONFINITE, FLAG_NUMBER, MathConst, NaryOp, PowTerm, Span, SymId,
+    FLAG_HAS_FLOAT, FLAG_HAS_NONFINITE, FLAG_NUMBER, FuncId, MathConst, NaryOp, PowTerm, Span,
+    SymId,
 };
 
 const TAG_INT: u8 = 1;
@@ -65,6 +66,9 @@ pub struct Arena {
     pub(crate) big_rat_map: FxHashMap<RBig, BigRatId>,
     pub(crate) symbols: Vec<SymbolData>,
     pub(crate) sym_map: FxHashMap<(Box<str>, AssumptionBits), SymId>,
+    // Pinned table of undefined/user function names (`y(x)`, `f(x, t)`).
+    pub(crate) funcs: Vec<Box<str>>,
+    pub(crate) func_map: FxHashMap<Box<str>, FuncId>,
 
     // Keyless hash-consing table indexing directly into `nodes`.
     pub(crate) intern_table: HashTable<ExprId>,
@@ -105,6 +109,8 @@ impl Arena {
             big_rat_map: FxHashMap::default(),
             symbols: Vec::new(),
             sym_map: FxHashMap::default(),
+            funcs: Vec::new(),
+            func_map: FxHashMap::default(),
             intern_table: HashTable::new(),
             max_nodes,
             max_pool_entries,
@@ -843,6 +849,33 @@ impl Arena {
         });
         self.sym_map.insert(key, sym_id);
         self.intern_fixed(ExprNode::Symbol(sym_id), flags, 0)
+    }
+
+    /// Interns an undefined/user function name (`Function("y")`) pinned across GC.
+    pub fn intern_func_name(&mut self, name: &str) -> Result<FuncId, ArenaError> {
+        let key: Box<str> = Box::from(name);
+        if let Some(&fid) = self.func_map.get(&key) {
+            return Ok(fid);
+        }
+        let fid = FuncId(u32::try_from(self.funcs.len()).map_err(|_| ArenaError::PoolOverflow)?);
+        self.funcs.push(key.clone());
+        self.func_map.insert(key, fid);
+        Ok(fid)
+    }
+
+    #[inline]
+    pub fn func_name(&self, fid: FuncId) -> &str {
+        &self.funcs[fid.0 as usize]
+    }
+
+    /// Applies an undefined/user function `fid` to `args` (e.g., `y(x)`).
+    pub fn apply_user_fn(&mut self, fid: FuncId, args: &[ExprId]) -> Result<ExprId, ArenaError> {
+        if (fid.0 as usize) >= self.funcs.len() {
+            return Err(ArenaError::InvalidArgument("invalid FuncId".into()));
+        }
+        let mark = self.scratch_args.len();
+        self.scratch_args.extend_from_slice(args);
+        self.intern_nary_fn_from_scratch(NaryOp::User(fid), mark)
     }
 
     /// Formats an expression in a SymPy-compatible string using `default_sort_key`

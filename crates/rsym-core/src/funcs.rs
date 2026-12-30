@@ -789,7 +789,8 @@ impl Arena {
         self.intern_nary_fn_from_scratch(op, mark)
     }
 
-    /// Constructs an unevaluated `Derivative(expr, v1, v2, ...)` node.
+    /// Constructs a canonical unevaluated `Derivative(expr, v1, v2, ...)` node,
+    /// flattening nested `Derivative(Derivative(f, x), x)` -> `Derivative(f, x, x)`.
     pub fn derivative(&mut self, expr: ExprId, vars: &[ExprId]) -> Result<ExprId, ArenaError> {
         if vars.is_empty() {
             return Err(ArenaError::InvalidArgument(
@@ -804,9 +805,38 @@ impl Arena {
             }
         }
         let mark = self.scratch_args.len();
-        self.scratch_args.push(expr);
+        if let ExprNode::NaryFn {
+            op: NaryOp::Derivative,
+            args,
+        } = *self.node(expr)
+        {
+            let start = args.start as usize;
+            let end = start + args.len as usize;
+            self.scratch_args.extend_from_slice(&self.expr_args[start..end]);
+        } else {
+            self.scratch_args.push(expr);
+        }
         self.scratch_args.extend_from_slice(vars);
         self.intern_nary_fn_from_scratch(NaryOp::Derivative, mark)
+    }
+
+    /// Constructs canonical unevaluated substitution node `Subs(expr, var, point)`.
+    pub fn subs_node(
+        &mut self,
+        expr: ExprId,
+        var: ExprId,
+        point: ExprId,
+    ) -> Result<ExprId, ArenaError> {
+        if !matches!(self.node(var), ExprNode::Symbol(_)) {
+            return Err(ArenaError::InvalidArgument(
+                "Subs variable must be a Symbol".into(),
+            ));
+        }
+        let mark = self.scratch_args.len();
+        self.scratch_args.push(expr);
+        self.scratch_args.push(var);
+        self.scratch_args.push(point);
+        self.intern_nary_fn_from_scratch(NaryOp::Subs, mark)
     }
 
     fn eval_sign(&mut self, arg: ExprId) -> Result<ExprId, ArenaError> {

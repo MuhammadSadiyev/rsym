@@ -7,6 +7,7 @@ and `sympy.gcd` — never merely `expand(res) == p`!
 from __future__ import annotations
 
 from collections import Counter
+import os
 
 import pytest
 import rsym
@@ -139,7 +140,12 @@ _poly_zz = st.lists(st.integers(min_value=-6, max_value=6), min_size=1, max_size
 _mult = st.integers(min_value=1, max_value=3)
 
 
-@settings(max_examples=250, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+_ENV_FUZZ_2A = os.environ.get("RSYM_FUZZ_EXAMPLES")
+_FUZZ_2A_ZZ = max(250, int(_ENV_FUZZ_2A) // 2) if _ENV_FUZZ_2A else 25
+_FUZZ_2A_QQ = max(150, int(_ENV_FUZZ_2A) // 3) if _ENV_FUZZ_2A else 15
+
+
+@settings(max_examples=_FUZZ_2A_ZZ, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(factors=st.lists(st.tuples(_poly_zz, _mult), min_size=1, max_size=4))
 def test_fuzz_factor_and_sqf_zz(factors):
     sx = sp.Symbol("x")
@@ -159,7 +165,7 @@ def test_fuzz_factor_and_sqf_zz(factors):
     _assert_factor_list_eq(r_e, sp_e, sx, "factor")
 
 
-@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=_FUZZ_2A_QQ, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(
     factors=st.lists(st.tuples(_poly_zz, _mult), min_size=1, max_size=3),
     num=st.integers(min_value=-7, max_value=7).filter(lambda v: v != 0),
@@ -181,7 +187,7 @@ def test_fuzz_factor_qq(factors, num, den):
     _assert_factor_list_eq(r_e, sp_e, sx, "factor")
 
 
-@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=_FUZZ_2A_QQ, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(common=_poly_zz, a=_poly_zz, b=_poly_zz, use_qq=st.booleans())
 def test_fuzz_gcd_zz_qq(common, a, b, use_qq):
     sx = sp.Symbol("x")

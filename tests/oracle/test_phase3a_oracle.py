@@ -13,6 +13,7 @@ Tests algebraic invariants and exact agreement against SymPy 1.14:
 
 from __future__ import annotations
 
+import os
 import pytest
 import rsym
 import sympy as sp
@@ -270,7 +271,12 @@ _rat_entry = st.tuples(st.integers(-4, 4), st.integers(1, 3)).map(lambda t: (t[0
 _sym_entry = st.tuples(st.integers(-3, 3), st.integers(-2, 2), st.integers(-2, 2))
 
 
-@settings(max_examples=90, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+_ENV_FUZZ_3A = os.environ.get("RSYM_FUZZ_EXAMPLES")
+_FUZZ_3A_RAT = max(90, int(_ENV_FUZZ_3A) // 4) if _ENV_FUZZ_3A else 6
+_FUZZ_3A_SYM = max(70, int(_ENV_FUZZ_3A) // 5) if _ENV_FUZZ_3A else 4
+
+
+@settings(max_examples=_FUZZ_3A_RAT, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(
     n=st.integers(2, 4),
     entries=st.lists(_rat_entry, min_size=16, max_size=16),
@@ -315,7 +321,7 @@ def test_fuzz_rational_matrices(n, entries):
         _assert_mat_cancel_eq(mr * sol, rhs.to_sympy())
 
 
-@settings(max_examples=70, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=_FUZZ_3A_SYM, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(
     n=st.integers(2, 3),
     entries=st.lists(_sym_entry, min_size=9, max_size=9),

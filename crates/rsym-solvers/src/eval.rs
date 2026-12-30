@@ -347,6 +347,23 @@ pub fn free_symbols(arena: &Arena, root: ExprId) -> Vec<ExprId> {
                 op: NaryOp::RootOf, ..
             } => {}
             ExprNode::NaryFn {
+                op: NaryOp::Subs,
+                args,
+            } => {
+                let slice = arena.expr_args(args);
+                if slice.len() == 3 {
+                    let (e, v, pt) = (slice[0], slice[1], slice[2]);
+                    for sym in free_symbols(arena, e) {
+                        if sym != v && seen.insert(sym) {
+                            out.push(sym);
+                        }
+                    }
+                    stack.push(pt);
+                } else {
+                    stack.extend_from_slice(slice);
+                }
+            }
+            ExprNode::NaryFn {
                 op: NaryOp::Integral,
                 args,
             } => {
@@ -412,6 +429,21 @@ pub fn contains_var(arena: &Arena, root: ExprId, var: ExprId) -> bool {
             ExprNode::NaryFn {
                 op: NaryOp::RootOf, ..
             } => {}
+            ExprNode::NaryFn {
+                op: NaryOp::Subs,
+                args,
+            } => {
+                let slice = arena.expr_args(args);
+                if slice.len() == 3 {
+                    let (e, v, pt) = (slice[0], slice[1], slice[2]);
+                    if var != v && contains_var(arena, e, var) {
+                        return true;
+                    }
+                    stack.push(pt);
+                } else {
+                    stack.extend_from_slice(slice);
+                }
+            }
             ExprNode::NaryFn {
                 op: NaryOp::Integral,
                 args,

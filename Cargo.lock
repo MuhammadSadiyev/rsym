@@ -611,6 +611,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsym-ode"
+version = "0.1.0"
+dependencies = [
+ "dashu-int",
+ "dashu-ratio",
+ "rsym-core",
+ "rsym-integrate",
+ "rsym-matrices",
+ "rsym-polys",
+ "rsym-simplify",
+ "rsym-solvers",
+ "rustc-hash",
+]
+
+[[package]]
 name = "rsym-polys"
 version = "0.1.0"
 dependencies = [
@@ -632,6 +647,7 @@ dependencies = [
  "rsym-core",
  "rsym-integrate",
  "rsym-matrices",
+ "rsym-ode",
  "rsym-polys",
  "rsym-simplify",
  "rsym-solvers",

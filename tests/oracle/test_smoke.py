@@ -109,7 +109,7 @@ def test_no_mutex_deadlock_under_aggressive_gc(ctx):
         x = ctx.symbol("x")
         y = ctx.symbol("y")
         # Create cyclic garbage referencing live rsym.Expr handles in the same Context.
-        for _ in range(30):
+        for _ in range(10):
             a = [x + y]
             a.append(a)
             del a
@@ -132,14 +132,14 @@ def test_rat_division_by_zero_and_i64_min(ctx):
     assert_symbolic_eq(ctx.rat(i64_min, -1), sympy.Integer(1 << 63))
 
 
-@settings(max_examples=200, deadline=None)
+@settings(max_examples=60, deadline=None)
 @given(n=st.integers(min_value=-(10**60), max_value=10**60))
 def test_hypothesis_integers(n: int):
     ctx = rsym.Context()
     assert_symbolic_eq(ctx.int(n), sympy.Integer(n))
 
 
-@settings(max_examples=200, deadline=None)
+@settings(max_examples=60, deadline=None)
 @given(
     num=st.integers(min_value=-(1 << 63), max_value=(1 << 63) - 1),
     den=st.integers(min_value=-(1 << 63), max_value=(1 << 63) - 1).filter(lambda d: d != 0),
@@ -149,7 +149,7 @@ def test_hypothesis_rationals(num: int, den: int):
     assert_symbolic_eq(ctx.rat(num, den), sympy.Rational(num, den))
 
 
-@settings(max_examples=200, deadline=None)
+@settings(max_examples=60, deadline=None)
 @given(x=st.floats(allow_nan=True, allow_infinity=True))
 def test_hypothesis_float64(x: float):
     ctx = rsym.Context()

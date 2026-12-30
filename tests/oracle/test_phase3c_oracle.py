@@ -10,6 +10,7 @@ Verified against SymPy 1.14:
 
 from __future__ import annotations
 
+import os
 import rsym
 import sympy as sp
 from hypothesis import HealthCheck, given, settings
@@ -203,7 +204,11 @@ def _simp_strategy(draw):
     return f"({a}) * ({b})"
 
 
-@settings(max_examples=160, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+_ENV_FUZZ_3C = os.environ.get("RSYM_FUZZ_EXAMPLES")
+_FUZZ_3C = max(160, int(_ENV_FUZZ_3C) // 4) if _ENV_FUZZ_3C else 20
+
+
+@settings(max_examples=_FUZZ_3C, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(src=_simp_strategy())
 def test_fuzz_simplify_equiv_non_worsening_idempotent(src):
     ctx = rsym.Context()

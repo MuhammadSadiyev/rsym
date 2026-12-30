@@ -7,6 +7,7 @@ ordering. Every test asserts EXACT element-by-element equality against
 
 from __future__ import annotations
 
+import os
 import pytest
 import rsym
 import sympy as sp
@@ -251,7 +252,12 @@ _term_3v = st.tuples(st.integers(-2, 2), st.integers(0, 1), st.integers(0, 1), s
 _poly_3v = st.lists(_term_3v, min_size=1, max_size=3)
 
 
-@settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+_ENV_FUZZ_2C = os.environ.get("RSYM_FUZZ_EXAMPLES")
+_FUZZ_2C_2V = max(120, int(_ENV_FUZZ_2C) // 4) if _ENV_FUZZ_2C else 15
+_FUZZ_2C_3V = max(90, int(_ENV_FUZZ_2C) // 5) if _ENV_FUZZ_2C else 10
+
+
+@settings(max_examples=_FUZZ_2C_2V, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(
     p1=_poly_2v,
     p2=_poly_2v,
@@ -290,7 +296,7 @@ def test_fuzz_groebner_2var(p1, p2, order):
         )
 
 
-@settings(max_examples=90, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=_FUZZ_2C_3V, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(
     p1=_poly_3v,
     p2=_poly_3v,

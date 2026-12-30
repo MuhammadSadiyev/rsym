@@ -360,7 +360,19 @@ impl Arena {
                                 return Err("Integral variable must be a Symbol".into());
                             }
                         }
-                        crate::node::NaryOp::User(_) => {}
+                        crate::node::NaryOp::Subs => {
+                            if slice.len() != 3 {
+                                return Err("Subs must have exactly 3 args".into());
+                            }
+                            if !matches!(self.node(slice[1]), ExprNode::Symbol(_)) {
+                                return Err("Subs variable must be a Symbol".into());
+                            }
+                        }
+                        crate::node::NaryOp::User(fid) => {
+                            if (fid.0 as usize) >= self.funcs.len() {
+                                return Err("invalid FuncId in User node".into());
+                            }
+                        }
                     }
                     for &a in slice {
                         stack.push(a);

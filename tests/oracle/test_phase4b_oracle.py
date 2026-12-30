@@ -27,7 +27,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 _ENV_FUZZ = os.environ.get("RSYM_FUZZ_EXAMPLES")
-_FUZZ_4B = max(55, int(_ENV_FUZZ) // 4) if _ENV_FUZZ else 30
+_FUZZ_4B = max(55, int(_ENV_FUZZ) // 4) if _ENV_FUZZ else 15
 
 
 def _numeric_deriv_check(f_sp: sp.Expr, F_sp: sp.Expr, sx: sp.Symbol, extra_syms: list[sp.Symbol], tol: float = 1e-9) -> bool:

@@ -151,6 +151,7 @@ pub enum NaryOp {
     AccumBounds,
     RootOf,
     Integral,
+    Subs,
     User(FuncId),
 }
 

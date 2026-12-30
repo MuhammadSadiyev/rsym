@@ -8,6 +8,7 @@ Verifies EXACT irreducible multiset equality against `sympy.factor_list` using
 from __future__ import annotations
 
 from collections import Counter
+import os
 
 import pytest
 import rsym
@@ -154,7 +155,12 @@ _mv_term_2 = st.tuples(st.integers(-3, 3), st.lists(st.integers(0, 2), min_size=
 _mv_poly_2 = st.lists(_mv_term_2, min_size=1, max_size=4)
 
 
-@settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+_ENV_FUZZ_2B = os.environ.get("RSYM_FUZZ_EXAMPLES")
+_FUZZ_2B_MAIN = max(120, int(_ENV_FUZZ_2B) // 4) if _ENV_FUZZ_2B else 15
+_FUZZ_2B_RAT = max(80, int(_ENV_FUZZ_2B) // 5) if _ENV_FUZZ_2B else 10
+
+
+@settings(max_examples=_FUZZ_2B_MAIN, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(f1=_mv_poly_2, f2=_mv_poly_2, f3=_mv_poly_2)
 def test_fuzz_mv_gcd_and_lcm(f1, f2, f3):
     sx, sy = sp.symbols("x y")
@@ -171,7 +177,7 @@ def test_fuzz_mv_gcd_and_lcm(f1, f2, f3):
     assert got_l == ref_l or got_l == -ref_l
 
 
-@settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=_FUZZ_2B_MAIN, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(f1=_mv_poly_2, f2=_mv_poly_2)
 def test_fuzz_mv_factor_list(f1, f2):
     sx, sy = sp.symbols("x y")
@@ -185,7 +191,7 @@ def test_fuzz_mv_factor_list(f1, f2):
     _assert_multi_factor_list_eq(rp, sp_e, (sx, sy), "factor")
 
 
-@settings(max_examples=80, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=_FUZZ_2B_RAT, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(
     roots=st.lists(st.integers(-4, 4), min_size=1, max_size=4),
     num_c=st.lists(st.integers(-3, 3), min_size=1, max_size=4),

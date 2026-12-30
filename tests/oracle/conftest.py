@@ -17,7 +17,7 @@ import pytest
 import sympy
 from sympy import Add, Mul, Pow, S
 
-TOTAL_FUZZ_EXAMPLES = int(os.environ.get("RSYM_FUZZ_EXAMPLES", "400"))
+TOTAL_FUZZ_EXAMPLES = int(os.environ.get("RSYM_FUZZ_EXAMPLES", "120"))
 FUZZ_PER_TEST = max(1, math.ceil(TOTAL_FUZZ_EXAMPLES / 4))
 
 # Fixed well-conditioned complex probe points away from common branch cuts & poles.

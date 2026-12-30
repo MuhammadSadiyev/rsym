@@ -22,10 +22,26 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PySlice, PyTuple};
 use rsym_core::{
-    Arena, ArenaError, AssumptionBits, ExprId, ExprMeta, ExprNode, MathConst, NaryOp, TriBool,
-    UnaryOp, num, parser,
+    Arena, ArenaError, AssumptionBits, ExprId, ExprMeta, ExprNode, FuncId, MathConst, NaryOp,
+    TriBool, UnaryOp, num, parser,
 };
 use rustc_hash::FxHashMap;
+
+fn map_ode_err(err: rsym_ode::OdeError) -> PyErr {
+    match err {
+        rsym_ode::OdeError::BudgetExceeded(msg) => {
+            PyMemoryError::new_err(format!("ODE budget exceeded: {msg}"))
+        }
+        rsym_ode::OdeError::NotImplemented(msg) => PyNotImplementedError::new_err(msg),
+        rsym_ode::OdeError::InvalidArgument(msg) => PyValueError::new_err(msg),
+        rsym_ode::OdeError::Arena(e) => map_arena_err(e),
+        rsym_ode::OdeError::Poly(e) => map_poly_err(e),
+        rsym_ode::OdeError::Matrix(e) => map_matrix_err(e),
+        rsym_ode::OdeError::Simplify(e) => map_simplify_err(e),
+        rsym_ode::OdeError::Solver(e) => map_solver_err(e),
+        rsym_ode::OdeError::Integrate(e) => map_integrate_err(e),
+    }
+}
 
 fn map_integrate_err(err: rsym_integrate::IntegrateError) -> PyErr {
     match err {
@@ -107,6 +123,23 @@ fn find_free_symbols(arena: &Arena, root: ExprId) -> Vec<ExprId> {
             ExprNode::NaryFn {
                 op: NaryOp::RootOf, ..
             } => {}
+            ExprNode::NaryFn {
+                op: NaryOp::Subs,
+                args,
+            } => {
+                let slice = arena.expr_args(args);
+                if slice.len() == 3 {
+                    let (e, v, pt) = (slice[0], slice[1], slice[2]);
+                    for sym in find_free_symbols(arena, e) {
+                        if sym != v && seen_syms.insert(sym) {
+                            syms.push(sym);
+                        }
+                    }
+                    stack.push(pt);
+                } else {
+                    stack.extend_from_slice(slice);
+                }
+            }
             ExprNode::NaryFn {
                 op: NaryOp::Integral,
                 args,
@@ -440,6 +473,7 @@ fn build_assumptions(
 }
 
 /// Owned operand extracted from Python BEFORE acquiring `SharedContext::state`.
+#[derive(Clone)]
 enum PyOperand {
     Slot(u32),
     SmallInt(i64),
@@ -538,6 +572,7 @@ enum SnapNode {
     Add(Vec<u32>),
     UnaryFn(UnaryOp, u32),
     NaryFn(NaryOp, Vec<u32>),
+    UserFn(String, Vec<u32>),
 }
 
 /// Iterative post-order DAG snapshot (stack-overflow-safe on arbitrarily deep DAGs).
@@ -624,7 +659,11 @@ fn snapshot_dag_iter(arena: &Arena, root: ExprId) -> (Vec<SnapNode>, u32) {
             ExprNode::UnaryFn { op, arg } => SnapNode::UnaryFn(op, memo[&arg]),
             ExprNode::NaryFn { op, args } => {
                 let mapped = arena.expr_args(args).iter().map(|a| memo[a]).collect();
-                SnapNode::NaryFn(op, mapped)
+                if let NaryOp::User(fid) = op {
+                    SnapNode::UserFn(arena.func_name(fid).to_string(), mapped)
+                } else {
+                    SnapNode::NaryFn(op, mapped)
+                }
             }
             ExprNode::Mul {
                 coeff,
@@ -727,6 +766,9 @@ struct SymPySingletons<'py> {
     accum_bounds_cls: Bound<'py, PyAny>,
     crootof_cls: Bound<'py, PyAny>,
     integral_cls: Bound<'py, PyAny>,
+    subs_cls: Bound<'py, PyAny>,
+    function_cls: Bound<'py, PyAny>,
+    applied_undef_cls: Bound<'py, PyAny>,
     eq_cls: Bound<'py, PyAny>,
     atan2_cls: Bound<'py, PyAny>,
     min_cls: Bound<'py, PyAny>,
@@ -771,6 +813,12 @@ impl<'py> SymPySingletons<'py> {
             accum_bounds_cls: sympy.getattr("AccumBounds")?,
             crootof_cls: sympy.getattr("CRootOf")?,
             integral_cls: sympy.getattr("Integral")?,
+            subs_cls: sympy.getattr("Subs")?,
+            function_cls: sympy.getattr("Function")?,
+            applied_undef_cls: sympy
+                .getattr("core")?
+                .getattr("function")?
+                .getattr("AppliedUndef")?,
             eq_cls: sympy.getattr("Eq")?,
             atan2_cls: sympy.getattr("atan2")?,
             min_cls: sympy.getattr("Min")?,
@@ -945,6 +993,16 @@ fn build_sympy_from_snapshot<'py>(
                             ));
                         }
                     }
+                    NaryOp::Subs => {
+                        if py_args.len() != 3 {
+                            return Err(PyValueError::new_err("Subs expects 3 internal args"));
+                        }
+                        let v_t = PyTuple::new(py, [py_args[1].clone_ref(py)])?;
+                        let p_t = PyTuple::new(py, [py_args[2].clone_ref(py)])?;
+                        sp.subs_cls
+                            .call1((py_args[0].clone_ref(py), v_t, p_t))?
+                            .unbind()
+                    }
                     _ => {
                         let tuple = PyTuple::new(py, py_args)?;
                         let kwargs = PyDict::new(py);
@@ -957,15 +1015,21 @@ fn build_sympy_from_snapshot<'py>(
                             NaryOp::Order
                             | NaryOp::AccumBounds
                             | NaryOp::RootOf
-                            | NaryOp::Integral => unreachable!(),
-                            NaryOp::User(_) => {
-                                return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                                    "user function export not implemented",
-                                ));
-                            }
+                            | NaryOp::Integral
+                            | NaryOp::Subs
+                            | NaryOp::User(_) => unreachable!(),
                         }
                     }
                 }
+            }
+            SnapNode::UserFn(name, args) => {
+                let func_obj = sp.function_cls.call1((name,))?;
+                let py_args: Vec<Py<PyAny>> = args
+                    .iter()
+                    .map(|&a| built[a as usize].as_ref().unwrap().clone_ref(py))
+                    .collect();
+                let tuple = PyTuple::new(py, py_args)?;
+                func_obj.call1(tuple)?.unbind()
             }
         };
         built[idx] = Some(obj);
@@ -986,6 +1050,7 @@ enum PyAstNode {
     Pow(u32, u32),
     UnaryFn(UnaryOp, u32),
     NaryFn(NaryOp, Vec<u32>),
+    UserFn(String, Vec<u32>),
 }
 
 fn read_opt_bool(obj: &Bound<'_, PyAny>, attr: &str) -> PyResult<Option<bool>> {
@@ -1190,6 +1255,23 @@ fn capture_sympy_ir<'py>(
             }
         }
         last_node.unwrap()
+    } else if obj.is_instance(&sp.subs_cls)? {
+        let e_id = capture_sympy_ir(&obj.getattr("expr")?, sp, memo, out)?;
+        let vars = obj.getattr("variables")?;
+        let pts = obj.getattr("point")?;
+        if vars.len()? != 1 || pts.len()? != 1 {
+            return Err(PyValueError::new_err("Subs currently supports 1 variable"));
+        }
+        let v_id = capture_sympy_ir(&vars.get_item(0)?, sp, memo, out)?;
+        let p_id = capture_sympy_ir(&pts.get_item(0)?, sp, memo, out)?;
+        PyAstNode::NaryFn(NaryOp::Subs, vec![e_id, v_id, p_id])
+    } else if obj.is_instance(&sp.applied_undef_cls)? {
+        let fname: String = obj.getattr("func")?.getattr("__name__")?.extract()?;
+        let mut args = Vec::new();
+        for item in obj.getattr("args")?.try_iter()? {
+            args.push(capture_sympy_ir(&item?, sp, memo, out)?);
+        }
+        PyAstNode::UserFn(fname, args)
     } else if obj.is_instance(&sp.cot_cls)? {
         let arg_obj = obj.getattr("args")?.get_item(0)?;
         let a = capture_sympy_ir(&arg_obj, sp, memo, out)?;
@@ -1299,8 +1381,14 @@ fn lower_ir_into_arena(arena: &mut Arena, nodes: &[PyAstNode], root: u32) -> Res
                         };
                         arena.integral(mapped[0], mapped[1], lim)?
                     }
+                    NaryOp::Subs => arena.subs_node(mapped[0], mapped[1], mapped[2])?,
                     NaryOp::User(_) => return Err(ArenaError::InvalidArgument("unsupported user func".into())),
                 }
+            }
+            PyAstNode::UserFn(name, args) => {
+                let fid = arena.intern_func_name(name)?;
+                let mapped: Vec<ExprId> = args.iter().map(|&i| ids[i as usize].unwrap()).collect();
+                arena.apply_user_fn(fid, &mapped)?
             }
         };
         ids[idx] = Some(id);
@@ -1631,10 +1719,45 @@ impl Context {
     #[pyo3(name = "Derivative", signature = (expr, *vars))]
     fn derivative(&self, expr: &Bound<'_, PyAny>, vars: &Bound<'_, PyTuple>) -> PyResult<Expr> {
         let e_op = extract_py_operand(&self.inner, expr)?;
-        let v_ops: Vec<PyOperand> = vars
-            .iter()
-            .map(|v| extract_py_operand(&self.inner, &v))
-            .collect::<PyResult<_>>()?;
+        let mut v_ops: Vec<PyOperand> = Vec::new();
+        let mut i = 0usize;
+        let len = vars.len();
+        while i < len {
+            let item = vars.get_item(i)?;
+            if let Ok(t) = item.cast::<PyTuple>() {
+                if t.len() != 2 {
+                    return Err(PyValueError::new_err("Derivative tuple must be (var, order)"));
+                }
+                let v = extract_py_operand(&self.inner, &t.get_item(0)?)?;
+                let ord: usize = t.get_item(1)?.extract()?;
+                if ord == 0 {
+                    return Err(PyValueError::new_err("Derivative order must be >= 1"));
+                }
+                for _ in 0..ord {
+                    v_ops.push(v.clone());
+                }
+                i += 1;
+            } else {
+                let v = extract_py_operand(&self.inner, &item)?;
+                if i + 1 < len {
+                    let next = vars.get_item(i + 1)?;
+                    if let Ok(ord) = next.extract::<usize>()
+                        && !next.is_instance_of::<PyBool>()
+                    {
+                        if ord == 0 {
+                            return Err(PyValueError::new_err("Derivative order must be >= 1"));
+                        }
+                        for _ in 0..ord {
+                            v_ops.push(v.clone());
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                v_ops.push(v);
+                i += 1;
+            }
+        }
         let mut guard = self.inner.lock_state();
         let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
         let vids: Vec<ExprId> = v_ops
@@ -1643,12 +1766,145 @@ impl Context {
             .collect::<Result<_, _>>()
             .map_err(map_arena_err)?;
         let res = guard.arena.derivative(eid, &vids).map_err(map_arena_err)?;
-        let slot = guard.alloc_root(res, &self.inner.pending_frees);
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
         drop(guard);
         Ok(Expr {
             ctx: Arc::clone(&self.inner),
             slot,
         })
+    }
+
+    #[pyo3(name = "Function")]
+    fn function(&self, name: &str) -> PyResult<PyFunction> {
+        let mut guard = self.inner.lock_state();
+        let fid = guard.arena.intern_func_name(name).map_err(map_arena_err)?;
+        drop(guard);
+        Ok(PyFunction {
+            ctx: Arc::clone(&self.inner),
+            fid,
+            name: name.to_string(),
+        })
+    }
+
+    #[pyo3(name = "Subs")]
+    fn subs_node(&self, expr: &Bound<'_, PyAny>, var: &Expr, point: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        ensure_same_ctx(&self.inner, &var.ctx)?;
+        let e_op = extract_py_operand(&self.inner, expr)?;
+        let p_op = extract_py_operand(&self.inner, point)?;
+        let mut guard = self.inner.lock_state();
+        let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
+        let vid = guard.get_root(var.slot);
+        let pid = intern_operand(&mut guard, p_op).map_err(map_arena_err)?;
+        let res = guard.arena.subs_node(eid, vid, pid).map_err(map_arena_err)?;
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    fn doit(&self, expr: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        let e_op = extract_py_operand(&self.inner, expr)?;
+        let mut guard = self.inner.lock_state();
+        let eid = intern_operand(&mut guard, e_op).map_err(map_arena_err)?;
+        let res = rsym_ode::doit(&mut guard.arena, eid).map_err(map_ode_err)?;
+        let slot = guard.alloc_root_and_gc(res, &self.inner.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.inner),
+            slot,
+        })
+    }
+
+    #[pyo3(signature = (ode, func = None, ics = None))]
+    fn dsolve(
+        &self,
+        ode: &Bound<'_, PyAny>,
+        func: Option<&Expr>,
+        ics: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Eq> {
+        if let Some(f) = func {
+            ensure_same_ctx(&self.inner, &f.ctx)?;
+        }
+        let ode_pair = extract_eq_or_expr(&self.inner, ode)?;
+        let mut ic_ops: Vec<(PyOperand, PyOperand)> = Vec::new();
+        if let Some(d) = ics {
+            for (k, v) in d.iter() {
+                ic_ops.push((
+                    extract_py_operand(&self.inner, &k)?,
+                    extract_py_operand(&self.inner, &v)?,
+                ));
+            }
+        }
+        let mut guard = self.inner.lock_state();
+        let ode_expr = match ode_pair {
+            (lhs_op, Some(rhs_op)) => {
+                let l = intern_operand(&mut guard, lhs_op).map_err(map_arena_err)?;
+                let r = intern_operand(&mut guard, rhs_op).map_err(map_arena_err)?;
+                guard.arena.sub(l, r).map_err(map_arena_err)?
+            }
+            (lhs_op, None) => intern_operand(&mut guard, lhs_op).map_err(map_arena_err)?,
+        };
+        let func_id = func.map(|f| guard.get_root(f.slot));
+        let mut ic_ids: Vec<(ExprId, ExprId)> = Vec::with_capacity(ic_ops.len());
+        for (k_op, v_op) in ic_ops {
+            let k = intern_operand(&mut guard, k_op).map_err(map_arena_err)?;
+            let v = intern_operand(&mut guard, v_op).map_err(map_arena_err)?;
+            ic_ids.push((k, v));
+        }
+        let ics_slice = if ic_ids.is_empty() {
+            None
+        } else {
+            Some(ic_ids.as_slice())
+        };
+        let (sl, sr) = rsym_ode::dsolve(&mut guard.arena, ode_expr, func_id, ics_slice)
+            .map_err(map_ode_err)?;
+        let slots = guard.alloc_roots_and_gc(&[sl, sr], &self.inner.pending_frees);
+        drop(guard);
+        Ok(Eq {
+            ctx: Arc::clone(&self.inner),
+            lhs_slot: slots[0],
+            rhs_slot: slots[1],
+        })
+    }
+
+    #[pyo3(signature = (ode, sol, func = None))]
+    fn checkodesol(
+        &self,
+        ode: &Bound<'_, PyAny>,
+        sol: &Bound<'_, PyAny>,
+        func: Option<&Expr>,
+    ) -> PyResult<bool> {
+        if let Some(f) = func {
+            ensure_same_ctx(&self.inner, &f.ctx)?;
+        }
+        let ode_pair = extract_eq_or_expr(&self.inner, ode)?;
+        let sol_eq = sol.cast::<Eq>().map_err(|_| {
+            PyTypeError::new_err("checkodesol expects sol to be an rsym.Eq")
+        })?;
+        ensure_same_ctx(&self.inner, &sol_eq.borrow().ctx)?;
+        let (sol_lhs_slot, sol_rhs_slot) = (sol_eq.borrow().lhs_slot, sol_eq.borrow().rhs_slot);
+
+        let mut guard = self.inner.lock_state();
+        let ode_expr = match ode_pair {
+            (lhs_op, Some(rhs_op)) => {
+                let l = intern_operand(&mut guard, lhs_op).map_err(map_arena_err)?;
+                let r = intern_operand(&mut guard, rhs_op).map_err(map_arena_err)?;
+                guard.arena.sub(l, r).map_err(map_arena_err)?
+            }
+            (lhs_op, None) => intern_operand(&mut guard, lhs_op).map_err(map_arena_err)?,
+        };
+        let sol_l = guard.get_root(sol_lhs_slot);
+        let sol_r = guard.get_root(sol_rhs_slot);
+        let (f_id, _, v_id) = match func {
+            Some(f) => rsym_ode::classify::unpack_func(&guard.arena, guard.get_root(f.slot))
+                .map_err(map_ode_err)?,
+            None => rsym_ode::classify::detect_func(&guard.arena, ode_expr)
+                .map_err(map_ode_err)?,
+        };
+        rsym_ode::checkodesol(&mut guard.arena, ode_expr, sol_l, sol_r, f_id, v_id)
+            .map_err(map_ode_err)
     }
 
     #[pyo3(signature = (src, symbols = None))]
@@ -3134,9 +3390,21 @@ impl Expr {
         })
     }
 
-    #[pyo3(signature = (mapping, simultaneous = false))]
-    fn subs(&self, mapping: &Bound<'_, PyAny>, simultaneous: bool) -> PyResult<Expr> {
-        let pairs = extract_pairs(&self.ctx, mapping)?;
+    #[pyo3(signature = (mapping, value = None, *, simultaneous = false))]
+    fn subs(
+        &self,
+        mapping: &Bound<'_, PyAny>,
+        value: Option<&Bound<'_, PyAny>>,
+        simultaneous: bool,
+    ) -> PyResult<Expr> {
+        let pairs = if let Some(val) = value {
+            vec![(
+                extract_py_operand(&self.ctx, mapping)?,
+                extract_py_operand(&self.ctx, val)?,
+            )]
+        } else {
+            extract_pairs(&self.ctx, mapping)?
+        };
         let mut guard = self.ctx.lock_state();
         let root = guard.get_root(self.slot);
         let mut id_pairs = Vec::with_capacity(pairs.len());
@@ -3335,6 +3603,18 @@ impl Expr {
             inner: Arc::clone(&self.ctx),
         }
         .integrate(self_obj.bind(py), limits, max_steps)
+    }
+
+    fn doit(&self) -> PyResult<Expr> {
+        let mut guard = self.ctx.lock_state();
+        let root = guard.get_root(self.slot);
+        let res = rsym_ode::doit(&mut guard.arena, root).map_err(map_ode_err)?;
+        let slot = guard.alloc_root_and_gc(res, &self.ctx.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.ctx),
+            slot,
+        })
     }
 
     #[pyo3(signature = (ratio = 1.7, max_steps = 256))]
@@ -3918,7 +4198,142 @@ fn py_max(args: &Bound<'_, PyTuple>) -> PyResult<Expr> {
 #[pyfunction]
 #[pyo3(name = "Derivative", signature = (expr, *vars))]
 fn py_derivative(expr: &Bound<'_, PyAny>, vars: &Bound<'_, PyTuple>) -> PyResult<Expr> {
+    if let Ok(e) = expr.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .derivative(expr, vars);
+    }
     default_context().derivative(expr, vars)
+}
+
+#[pyclass(name = "Function")]
+#[derive(Clone)]
+pub struct PyFunction {
+    ctx: Arc<SharedContext>,
+    fid: FuncId,
+    name: String,
+}
+
+#[pymethods]
+impl PyFunction {
+    #[new]
+    fn new(name: &str) -> PyResult<Self> {
+        default_context().function(name)
+    }
+
+    #[pyo3(signature = (*args))]
+    fn __call__(&self, args: &Bound<'_, PyTuple>) -> PyResult<Expr> {
+        let mut ops = Vec::with_capacity(args.len());
+        for item in args.iter() {
+            ops.push(extract_py_operand(&self.ctx, &item)?);
+        }
+        let mut guard = self.ctx.lock_state();
+        let mut ids = Vec::with_capacity(ops.len());
+        for o in ops {
+            ids.push(intern_operand(&mut guard, o).map_err(map_arena_err)?);
+        }
+        let res = guard
+            .arena
+            .apply_user_fn(self.fid, &ids)
+            .map_err(map_arena_err)?;
+        let slot = guard.alloc_root_and_gc(res, &self.ctx.pending_frees);
+        drop(guard);
+        Ok(Expr {
+            ctx: Arc::clone(&self.ctx),
+            slot,
+        })
+    }
+
+    fn __str__(&self) -> &str {
+        &self.name
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Function('{}')", self.name)
+    }
+}
+
+fn extract_eq_or_expr(
+    ctx: &Arc<SharedContext>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<(PyOperand, Option<PyOperand>)> {
+    if let Ok(eq) = obj.cast::<Eq>() {
+        let er = eq.borrow();
+        ensure_same_ctx(ctx, &er.ctx)?;
+        return Ok((PyOperand::Slot(er.lhs_slot), Some(PyOperand::Slot(er.rhs_slot))));
+    }
+    Ok((extract_py_operand(ctx, obj)?, None))
+}
+
+#[pyfunction]
+#[pyo3(name = "Subs")]
+fn py_subs_node(expr: &Bound<'_, PyAny>, var: &Expr, point: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    Context {
+        inner: Arc::clone(&var.ctx),
+    }
+    .subs_node(expr, var, point)
+}
+
+#[pyfunction]
+fn doit(expr: &Expr) -> PyResult<Expr> {
+    expr.doit()
+}
+
+#[pyfunction]
+#[pyo3(signature = (ode, func = None, ics = None))]
+fn dsolve(
+    ode: &Bound<'_, PyAny>,
+    func: Option<&Expr>,
+    ics: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Eq> {
+    if let Some(f) = func {
+        return Context {
+            inner: Arc::clone(&f.ctx),
+        }
+        .dsolve(ode, func, ics);
+    }
+    if let Ok(eq) = ode.cast::<Eq>() {
+        return Context {
+            inner: Arc::clone(&eq.borrow().ctx),
+        }
+        .dsolve(ode, func, ics);
+    }
+    if let Ok(e) = ode.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .dsolve(ode, func, ics);
+    }
+    default_context().dsolve(ode, func, ics)
+}
+
+#[pyfunction]
+#[pyo3(signature = (ode, sol, func = None))]
+fn checkodesol(
+    ode: &Bound<'_, PyAny>,
+    sol: &Bound<'_, PyAny>,
+    func: Option<&Expr>,
+) -> PyResult<bool> {
+    if let Some(f) = func {
+        return Context {
+            inner: Arc::clone(&f.ctx),
+        }
+        .checkodesol(ode, sol, func);
+    }
+    if let Ok(eq) = ode.cast::<Eq>() {
+        return Context {
+            inner: Arc::clone(&eq.borrow().ctx),
+        }
+        .checkodesol(ode, sol, func);
+    }
+    if let Ok(e) = ode.cast::<Expr>() {
+        return Context {
+            inner: Arc::clone(&e.borrow().ctx),
+        }
+        .checkodesol(ode, sol, func);
+    }
+    default_context().checkodesol(ode, sol, func)
 }
 fn map_matrix_err(err: rsym_matrices::MatrixError) -> PyErr {
     match err {
@@ -7061,6 +7476,7 @@ fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SparseMatrix>()?;
     m.add_class::<Eq>()?;
     m.add_class::<Set>()?;
+    m.add_class::<PyFunction>()?;
     m.add_function(wrap_pyfunction!(default_context, m)?)?;
     m.add_function(wrap_pyfunction!(py_symbol, m)?)?;
     m.add_function(wrap_pyfunction!(symbols, m)?)?;
@@ -7135,6 +7551,10 @@ fn rsym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(nonlinsolve, m)?)?;
     m.add_function(wrap_pyfunction!(py_integral, m)?)?;
     m.add_function(wrap_pyfunction!(integrate, m)?)?;
+    m.add_function(wrap_pyfunction!(py_subs_node, m)?)?;
+    m.add_function(wrap_pyfunction!(doit, m)?)?;
+    m.add_function(wrap_pyfunction!(dsolve, m)?)?;
+    m.add_function(wrap_pyfunction!(checkodesol, m)?)?;
     m.add("O", m.getattr("Order")?)?;
     m.add("EmptySet", Set { ctx: default_ctx_arc(), repr: PySetRepr::EmptySet })?;
     m.add("Reals", Set { ctx: default_ctx_arc(), repr: PySetRepr::Reals })?;

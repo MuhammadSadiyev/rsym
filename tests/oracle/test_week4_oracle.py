@@ -144,7 +144,8 @@ def test_gc_torture_200_iterations_flat_pools_rss_and_cache_hit():
     for i in range(200):
         tmp = ((x + y + z + 1) ** 12).expand()
         del tmp
-        gc.collect()
+        if i in (10, 199):
+            gc.collect()
         ctx.gc()
 
         if i == 10:

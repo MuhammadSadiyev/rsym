@@ -81,6 +81,20 @@ impl Arena {
                     ExprNode::NaryFn { op: NaryOp::RootOf, .. } => {
                         dep_done.insert(id, false);
                     }
+                    ExprNode::NaryFn { op: NaryOp::Subs, args } => {
+                        let slice = self.expr_args(args);
+                        stack.push((id, true));
+                        if slice.len() == 3 {
+                            stack.push((slice[2], false));
+                            if slice[1] != var {
+                                stack.push((slice[0], false));
+                            }
+                        } else {
+                            for &a in slice {
+                                stack.push((a, false));
+                            }
+                        }
+                    }
                     ExprNode::NaryFn { op: NaryOp::Integral, args } => {
                         let slice = self.expr_args(args);
                         stack.push((id, true));
@@ -128,6 +142,14 @@ impl Arena {
                     let slice = self.expr_args(args);
                     // Derivative(expr, v1, ...) depends on `var` if `expr` does (conservative).
                     !slice.is_empty() && dep_done[&slice[0]]
+                }
+                ExprNode::NaryFn { op: NaryOp::Subs, args } => {
+                    let slice = self.expr_args(args);
+                    if slice.len() == 3 {
+                        dep_done[&slice[2]] || (slice[1] != var && dep_done[&slice[0]])
+                    } else {
+                        slice.iter().any(|a| dep_done[a])
+                    }
                 }
                 ExprNode::NaryFn { op: NaryOp::Integral, args } => {
                     let slice = self.expr_args(args);
@@ -380,6 +402,7 @@ impl Arena {
                             self.div(num_expr, den_expr)?
                         }
                         NaryOp::RootOf => zero,
+                        NaryOp::Subs => self.derivative(id, &[var])?,
                         NaryOp::Integral => {
                             if slice.len() == 2 {
                                 let (f, u) = (slice[0], slice[1]);
@@ -428,6 +451,153 @@ impl Arena {
             .iter()
             .map(|r| memo.get(r).copied().unwrap_or(zero))
             .collect())
+    }
+
+    /// Evaluates nested `Derivative(...)` and `Subs(...)` nodes bottom-up while leaving
+    /// applied undefined functions (`Derivative(y(x), x)`) untouched.
+    pub fn doit_derivatives(&mut self, root: ExprId) -> Result<ExprId, ArenaError> {
+        let mut memo: FxHashMap<ExprId, ExprId> = FxHashMap::default();
+        let mut stack: Vec<(ExprId, bool)> = vec![(root, false)];
+        while let Some((id, visited)) = stack.pop() {
+            if memo.contains_key(&id) {
+                continue;
+            }
+            if !visited {
+                match *self.node(id) {
+                    ExprNode::Pow { base, exp } => {
+                        stack.push((id, true));
+                        stack.push((exp, false));
+                        stack.push((base, false));
+                    }
+                    ExprNode::UnaryFn { arg, .. } => {
+                        stack.push((id, true));
+                        stack.push((arg, false));
+                    }
+                    ExprNode::NaryFn {
+                        op: NaryOp::RootOf, ..
+                    } => {
+                        memo.insert(id, id);
+                    }
+                    ExprNode::NaryFn { args, .. } => {
+                        stack.push((id, true));
+                        for &a in self.expr_args(args).to_vec().iter().rev() {
+                            stack.push((a, false));
+                        }
+                    }
+                    ExprNode::Add { terms, .. } => {
+                        stack.push((id, true));
+                        for t in self.add_terms(terms).to_vec().iter().rev() {
+                            stack.push((t.term, false));
+                        }
+                    }
+                    ExprNode::Mul { comm, noncomm, .. } => {
+                        stack.push((id, true));
+                        for &nc in self.expr_args(noncomm).to_vec().iter().rev() {
+                            stack.push((nc, false));
+                        }
+                        for p in self.pow_terms(comm).to_vec().iter().rev() {
+                            stack.push((p.exp, false));
+                            stack.push((p.base, false));
+                        }
+                    }
+                    _ => {
+                        memo.insert(id, id);
+                    }
+                }
+                continue;
+            }
+            let rebuilt = match *self.node(id) {
+                ExprNode::Pow { base, exp } => {
+                    let nb = memo[&base];
+                    let ne = memo[&exp];
+                    if nb == base && ne == exp {
+                        id
+                    } else {
+                        self.pow(nb, ne)?
+                    }
+                }
+                ExprNode::UnaryFn { op, arg } => {
+                    let na = memo[&arg];
+                    if na == arg {
+                        id
+                    } else {
+                        self.unary_fn(op, na)?
+                    }
+                }
+                ExprNode::Add { coeff, terms } => {
+                    let mut changed = false;
+                    let mut args = Vec::with_capacity(terms.len as usize + 1);
+                    if !num::is_exact_zero(self, coeff) {
+                        args.push(coeff);
+                    }
+                    for t in self.add_terms(terms).to_vec() {
+                        let nt = memo[&t.term];
+                        changed |= nt != t.term;
+                        args.push(self.mul(t.coeff, nt)?);
+                    }
+                    if !changed { id } else { self.add_many(&args)? }
+                }
+                ExprNode::Mul {
+                    coeff,
+                    comm,
+                    noncomm,
+                } => {
+                    let mut changed = false;
+                    let mut args = vec![coeff];
+                    for p in self.pow_terms(comm).to_vec() {
+                        let nb = memo[&p.base];
+                        let ne = memo[&p.exp];
+                        changed |= nb != p.base || ne != p.exp;
+                        args.push(self.pow(nb, ne)?);
+                    }
+                    for &nc in self.expr_args(noncomm).to_vec().iter() {
+                        let nnc = memo[&nc];
+                        changed |= nnc != nc;
+                        args.push(nnc);
+                    }
+                    if !changed { id } else { self.mul_many(&args)? }
+                }
+                ExprNode::NaryFn { op, args } => {
+                    let raw = self.expr_args(args).to_vec();
+                    let new_args: Vec<ExprId> = raw.iter().map(|a| memo[a]).collect();
+                    match op {
+                        NaryOp::Derivative if new_args.len() >= 2 => {
+                            let mut cur = new_args[0];
+                            for &v in &new_args[1..] {
+                                cur = self.diff(cur, v)?;
+                            }
+                            cur
+                        }
+                        NaryOp::Subs if new_args.len() == 3 => {
+                            let (e, v, pt) = (new_args[0], new_args[1], new_args[2]);
+                            if matches!(
+                                self.node(e),
+                                ExprNode::NaryFn {
+                                    op: NaryOp::Derivative,
+                                    ..
+                                }
+                            ) {
+                                self.subs_node(e, v, pt)?
+                            } else {
+                                self.subs(e, &[(v, pt)], false)?
+                            }
+                        }
+                        _ => {
+                            if new_args == raw {
+                                id
+                            } else {
+                                let mark = self.scratch_args.len();
+                                self.scratch_args.extend_from_slice(&new_args);
+                                self.intern_nary_fn_from_scratch(op, mark)?
+                            }
+                        }
+                    }
+                }
+                _ => id,
+            };
+            memo.insert(id, rebuilt);
+        }
+        Ok(memo[&root])
     }
 
     fn diff_pow_parts(
