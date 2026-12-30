@@ -214,8 +214,7 @@ impl Arena {
                     let end = start + args.len as usize;
                     let mut changed = false;
                     let mut new_args = Vec::with_capacity(end - start);
-                    for i in start..end {
-                        let a = self.expr_args[i];
+                    for &a in &self.expr_args[start..end] {
                         let na = memo[&a];
                         changed |= na != a;
                         new_args.push(na);
@@ -308,8 +307,7 @@ impl Arena {
                     }
                     let nc_start = noncomm.start as usize;
                     let nc_end = nc_start + noncomm.len as usize;
-                    for i in nc_start..nc_end {
-                        let nc = self.expr_args[i];
+                    for &nc in &self.expr_args[nc_start..nc_end] {
                         let nnc = memo[&nc];
                         changed |= nnc != nc;
                         new_args.push(nnc);
@@ -787,8 +785,7 @@ impl Arena {
                     }
                     let nc_start = noncomm.start as usize;
                     let nc_end = nc_start + noncomm.len as usize;
-                    for i in nc_start..nc_end {
-                        let nc = self.expr_args[i];
+                    for &nc in &self.expr_args[nc_start..nc_end] {
                         let nnc = memo[&nc];
                         changed |= nnc != nc;
                         new_args.push(nnc);
@@ -864,8 +861,7 @@ impl Arena {
                     let end = start + args.len as usize;
                     let mut changed = false;
                     let mut new_args = Vec::with_capacity(end - start);
-                    for i in start..end {
-                        let a = self.expr_args[i];
+                    for &a in &self.expr_args[start..end] {
                         let na = memo[&a];
                         changed |= na != a;
                         new_args.push(na);
