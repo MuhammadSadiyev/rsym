@@ -101,6 +101,11 @@ impl PolyQQ {
     }
 
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.num.is_empty()
+    }
+
+    #[inline]
     pub fn is_zero(&self) -> bool {
         self.num.is_zero()
     }
@@ -382,6 +387,7 @@ fn sift_up_qq<K: Copy>(heap: &mut [QqHeapItem<K>], mut i: usize, cmp: &impl Fn(K
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn heap_div_qq_packed<K: Copy + Eq>(
     f_m: &[K],
     f_c: &[RBig],
@@ -542,6 +548,7 @@ fn sift_up_qq_flat(heap: &mut [QqFlatHeapItem], mut i: usize, order: MonomialOrd
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn heap_div_qq_flat(
     f_d: &[u32],
     f_c: &[RBig],

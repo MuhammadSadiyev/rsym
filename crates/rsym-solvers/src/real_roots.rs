@@ -513,7 +513,7 @@ pub fn eval_rootof_decimal(f: &DupZZ, index: usize, prec: usize) -> Result<Strin
     if max_abs > UBig::ZERO && max_abs.bit_len() < iv.shift {
         extra_bits += iv.shift - max_abs.bit_len();
     }
-    let target_bits = ((prec as f64) * 3.3219281).ceil() as usize + extra_bits;
+    let target_bits = ((prec as f64) * std::f64::consts::LOG2_10).ceil() as usize + extra_bits;
     let ref_iv = refine_interval(&prim, iv, target_bits);
     let (lo, hi) = ref_iv.to_rbig_pair();
     let mid = (lo + hi) / RBig::from(2);

@@ -217,27 +217,28 @@ pub fn tr2i(arena: &mut Arena, root: ExprId) -> Result<ExprId, SimplifyError> {
         let mut out_parts = vec![coeff];
         let mut changed = false;
         for ((is_hyp, arg), (si, sk)) in &sines {
-            if let Some(&(ci, ck)) = cosines.get(&(*is_hyp, *arg)) {
-                if *sk > 0 && ck < 0 {
-                    let take = (*sk).min(-ck);
-                    used[*si] = true;
-                    used[ci] = true;
-                    changed = true;
-                    let t_fn = if *is_hyp {
-                        a.tanh(*arg)?
-                    } else {
-                        a.tan(*arg)?
-                    };
-                    let tk = a.intern_int(take)?;
-                    out_parts.push(a.pow(t_fn, tk)?);
-                    if *sk > take {
-                        let rem = a.intern_int(*sk - take)?;
-                        out_parts.push(a.pow(pts[*si].base, rem)?);
-                    }
-                    if -ck > take {
-                        let rem = a.intern_int(ck + take)?;
-                        out_parts.push(a.pow(pts[ci].base, rem)?);
-                    }
+            if let Some(&(ci, ck)) = cosines.get(&(*is_hyp, *arg))
+                && *sk > 0
+                && ck < 0
+            {
+                let take = (*sk).min(-ck);
+                used[*si] = true;
+                used[ci] = true;
+                changed = true;
+                let t_fn = if *is_hyp {
+                    a.tanh(*arg)?
+                } else {
+                    a.tan(*arg)?
+                };
+                let tk = a.intern_int(take)?;
+                out_parts.push(a.pow(t_fn, tk)?);
+                if *sk > take {
+                    let rem = a.intern_int(*sk - take)?;
+                    out_parts.push(a.pow(pts[*si].base, rem)?);
+                }
+                if -ck > take {
+                    let rem = a.intern_int(ck + take)?;
+                    out_parts.push(a.pow(pts[ci].base, rem)?);
                 }
             }
         }
@@ -443,6 +444,7 @@ fn as_trig_factor(arena: &Arena, id: ExprId) -> Option<(TKind, ExprId)> {
 }
 
 /// Extracts `(rest_factors_key, k1, a1, k2, a2)` for a term containing a pair of unit-power trig factors.
+#[allow(clippy::type_complexity)]
 fn decompose_trig_pair(
     arena: &mut Arena,
     coeff: ExprId,
@@ -499,8 +501,10 @@ fn decompose_trig_pair(
 }
 
 /// TR10i: contracts angle-addition/subtraction sums:
+///
 /// - `c*sin(a)*cos(b) ± c*cos(a)*sin(b) -> c*sin(a ± b)`
 /// - `c*cos(a)*cos(b) ∓ c*sin(a)*sin(b) -> c*cos(a ± b)`
+///
 /// (and hyperbolic `sinh`/`cosh` analogs).
 pub fn tr10i(arena: &mut Arena, root: ExprId) -> Result<ExprId, SimplifyError> {
     bottom_up(arena, root, |a, id| {

@@ -542,6 +542,7 @@ fn try_bernoulli(
 }
 
 /// Solves Exact ODE `M + N*y' = 0` and checks simple integrating factors `mu(x)` / `mu(y)`.
+#[allow(clippy::too_many_arguments)]
 fn try_exact(
     arena: &mut Arena,
     m: ExprId,

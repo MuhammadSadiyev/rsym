@@ -457,7 +457,7 @@ mod tests {
     fn gc_empty_roots_collects_everything() {
         let mut arena = Arena::new();
         let _ = parser::parse_expr(&mut arena, "x + y*z + sin(x)").unwrap();
-        assert!(arena.len() > 0);
+        assert!(!arena.is_empty());
         let mut roots: Vec<Option<ExprId>> = vec![None, None];
         let stats = arena.gc(&mut roots);
         assert_eq!(stats.nodes_after, 0);

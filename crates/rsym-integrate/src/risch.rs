@@ -226,6 +226,7 @@ fn solve_risch_ode_rat_qq(
         let rv = dup_qq_coeff(&rhs, row);
         b_vals.push(crate::expr_poly::rbig_to_expr(arena, &rv)?);
     }
+    #[allow(clippy::needless_range_loop)]
     for k in 0..=max_du {
         // Contribution of `c_k * x^k` to `U' * V + (dg * V - V') * U`:
         // 1) `k * x^(k-1) * V`

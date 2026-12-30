@@ -58,7 +58,7 @@ impl SparseMatrix {
             if num::is_exact_zero(arena, v) {
                 continue;
             }
-            if let Some(prev) = by_pos.get(&((r, c))).copied() {
+            if let Some(prev) = by_pos.get(&(r, c)).copied() {
                 let sum = arena.add(prev, v)?;
                 if num::is_exact_zero(arena, sum) {
                     by_pos.remove(&(r, c));

@@ -246,12 +246,17 @@ impl PolyZZ {
     }
 
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.coeffs.is_empty()
+    }
+
+    #[inline]
     pub fn is_zero(&self) -> bool {
         self.coeffs.is_empty()
     }
 
     pub fn is_constant(&self) -> bool {
-        self.len() == 0 || (self.len() == 1 && self.monoms.is_zero_monom(0, self.nvars, self.order))
+        self.is_empty() || (self.len() == 1 && self.monoms.is_zero_monom(0, self.nvars, self.order))
     }
 
     pub fn storage_kind(&self) -> &'static str {
@@ -333,7 +338,7 @@ impl PolyZZ {
         }
         let coeffs = match &self.coeffs {
             CoeffStorageZZ::Small(v) => {
-                if v.iter().any(|&c| c == i64::MIN) {
+                if v.contains(&i64::MIN) {
                     CoeffStorageZZ::Big(v.iter().map(|&c| -IBig::from(c)).collect())
                 } else {
                     CoeffStorageZZ::Small(v.iter().map(|&c| -c).collect())
@@ -1021,7 +1026,7 @@ fn hash_mul_packed_u64_small(
             entries.push((k ^ xor_mask, k, small));
         }
     }
-    entries.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+    entries.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
     let mut out_m = Vec::with_capacity(entries.len());
     let mut out_c = Vec::with_capacity(entries.len());
     for (_, k, c) in entries {
@@ -1103,7 +1108,7 @@ fn hash_mul_packed_u128_small(
             entries.push((k ^ xor_mask, k, small));
         }
     }
-    entries.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+    entries.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
     let mut out_m = Vec::with_capacity(entries.len());
     let mut out_c = Vec::with_capacity(entries.len());
     for (_, k, c) in entries {
@@ -1124,9 +1129,9 @@ fn heap_mul_packed_small<K: Copy + Eq>(
     let na = a_m.len();
     let nb = b_m.len();
     let mut heap: Vec<HeapItem<K>> = Vec::with_capacity(na);
-    for i in 0..na {
+    for (i, &am) in a_m.iter().enumerate() {
         heap.push(HeapItem {
-            key: add_key(a_m[i], b_m[0]),
+            key: add_key(am, b_m[0]),
             a_idx: i,
             b_idx: 0,
         });
@@ -1183,9 +1188,9 @@ fn heap_mul_packed_big<K: Copy + Eq>(
     let na = a_m.len();
     let nb = b_m.len();
     let mut heap: Vec<HeapItem<K>> = Vec::with_capacity(na);
-    for i in 0..na {
+    for (i, &am) in a_m.iter().enumerate() {
         heap.push(HeapItem {
-            key: add_key(a_m[i], b_m[0]),
+            key: add_key(am, b_m[0]),
             a_idx: i,
             b_idx: 0,
         });
@@ -1427,6 +1432,7 @@ fn sift_up<K: Copy, F: Fn(K, K) -> Ordering>(heap: &mut [HeapItem<K>], mut i: us
     heap[i] = item;
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn heap_div_packed_small<K: Copy + Eq>(
     f_m: &[K],
     f_c: &[i64],
@@ -1562,6 +1568,7 @@ fn heap_div_packed_small<K: Copy + Eq>(
     DivOutcome::Exact((q_m, q_c, r_m, r_c))
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn heap_div_packed_big<K: Copy + Eq>(
     f_m: &[K],
     f_c: &[IBig],
@@ -1729,6 +1736,7 @@ fn sift_up_flat(heap: &mut [FlatHeapItem], mut i: usize, order: MonomialOrder) {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn heap_div_flat_big(
     f_d: &[u32],
     f_c: &[IBig],

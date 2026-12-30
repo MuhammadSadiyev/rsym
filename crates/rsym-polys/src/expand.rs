@@ -170,8 +170,7 @@ fn collect_poly_gens(
                 stack.push(coeff);
                 for p in arena.pow_terms(comm) {
                     if let Some(e) = num::as_i64(arena, p.exp)
-                        && e >= 0
-                        && e <= 256
+                        && (0..=256).contains(&e)
                     {
                         stack.push(p.base);
                     } else if seen.insert(id) {
@@ -183,8 +182,7 @@ fn collect_poly_gens(
             }
             ExprNode::Pow { base, exp } => {
                 if let Some(e) = num::as_i64(arena, exp)
-                    && e >= 0
-                    && e <= 256
+                    && (0..=256).contains(&e)
                 {
                     stack.push(base);
                 } else if seen.insert(id) {

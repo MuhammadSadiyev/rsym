@@ -6,9 +6,12 @@ build-backend = "maturin"
 name = "rsym"
 version = "0.1.0"
 requires-python = ">=3.12"
+readme = "README.md"
+license = { text = "MIT OR Apache-2.0" }
 description = "High-performance arena-backed symbolic math engine in Rust with Python bindings"
 
 [tool.maturin]
 manifest-path = "crates/rsym-py/Cargo.toml"
-module-name = "rsym"
+python-source = "python"
+module-name = "rsym._rsym"
 features = ["extension-module"]

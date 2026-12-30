@@ -906,8 +906,8 @@ fn integrate_rational_parametric(
                 cur_a.clone()
             } else {
                 let mut rest = vec![one];
-                for j in (idx + 1)..var_factors.len() {
-                    rest = poly_mul(arena, &rest, &full_parts[j])?;
+                for fp in full_parts.iter().skip(idx + 1).take(var_factors.len() - idx - 1) {
+                    rest = poly_mul(arena, &rest, fp)?;
                 }
                 let (_, s, t) = poly_xgcd(arena, &full_parts[idx], &rest)?;
                 let p1 = poly_mul(arena, &t, &cur_a)?;

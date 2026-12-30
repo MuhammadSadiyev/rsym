@@ -90,7 +90,7 @@ pub fn integrate_definite(
         };
 
         let hi_dir = if is_pos_inf(arena, b_i) { "+" } else { "-" };
-        let lo_dir = if is_neg_inf(arena, a_i) { "+" } else { "+" };
+        let lo_dir = "+";
 
         let Ok(lim_hi) = limit(arena, ant_sub, var, b_i, hi_dir, lim_budget) else {
             return Ok(arena.integral(expr, var, Some((lo, hi)))?);

@@ -361,7 +361,7 @@ impl MpFp {
         }
     }
 
-    fn add(&self, other: &Self, level: usize) -> Self {
+    fn add(&self, other: &Self, _level: usize) -> Self {
         match (self, other) {
             (MpFp::Uni(a), MpFp::Uni(b)) => MpFp::Uni(a.add(b)),
             (MpFp::Multi { p, coeffs: a }, MpFp::Multi { coeffs: b, .. }) => {
@@ -369,7 +369,7 @@ impl MpFp {
                 let mut out = Vec::with_capacity(n);
                 for i in 0..n {
                     match (a.get(i), b.get(i)) {
-                        (Some(x), Some(y)) => out.push(x.add(y, level - 1)),
+                        (Some(x), Some(y)) => out.push(x.add(y, _level - 1)),
                         (Some(x), None) => out.push(x.clone()),
                         (None, Some(y)) => out.push(y.clone()),
                         (None, None) => unreachable!(),
@@ -1029,10 +1029,10 @@ fn gcd_modular_multi(fa_in: &PolyZZ, gb_in: &PolyZZ, active: &[usize]) -> PolyZZ
                 }
             }
             for (e, gv) in gp_map {
-                if !crt_map.contains_key(&e) {
+                if let std::collections::btree_map::Entry::Vacant(e) = crt_map.entry(e) {
                     let delta = mod_mul(gv, inv_m, p);
                     if delta != 0 {
-                        crt_map.insert(e, &m_ib * IBig::from(delta));
+                        e.insert(&m_ib * IBig::from(delta));
                     }
                 }
             }

@@ -159,6 +159,7 @@ pub fn try_direct_rule(
 }
 
 /// Attempts general `u`-substitution `f(g(x)) * g'(x)`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn try_u_sub(
     arena: &mut Arena,
     expr: ExprId,
@@ -278,6 +279,7 @@ pub fn try_u_sub(
 
 /// Integrates trigonometric & hyperbolic powers, product-to-sum, and Weierstrass
 /// `t = tan((a*x + b)/2)` for rational functions of `sin`, `cos`, `tan`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn try_trig_rules(
     arena: &mut Arena,
     expr: ExprId,
@@ -302,20 +304,18 @@ pub fn try_trig_rules(
     let (c, core) = split_const_factor(arena, expr, var)?;
 
     // 1. `sin(u)^m * cos(u)^n` (including `tan(u)^k` and `sin(u)^m` / `cos(u)^n`)
-    if let Some((arg, m, n)) = extract_sin_cos_powers(arena, core, var)? {
-        if let Some((a, _)) = extract_linear(arena, arg, var)? {
+    if let Some((arg, m, n)) = extract_sin_cos_powers(arena, core, var)?
+        && let Some((a, _)) = extract_linear(arena, arg, var)? {
             let res = integrate_sin_cos_pow(arena, arg, a, m, n, var)?;
             if let Some(r) = res {
                 return Ok(Some(arena.mul(c, r)?));
             }
         }
-    }
 
     // 2. `tan(u)^k` for integer `k >= 2`
     if let ExprNode::Pow { base, exp } = *arena.node(core)
         && let Some(k) = num::as_i64(arena, exp)
-        && k >= 2
-        && k <= 20
+        && (2..=20).contains(&k)
         && let ExprNode::UnaryFn {
             op: UnaryOp::Tan,
             arg,
@@ -333,11 +333,10 @@ pub fn try_trig_rules(
     }
 
     // 3. Product-to-sum for `sin(a*x+b)*cos(c*x+d)` / `sin*sin` / `cos*cos`
-    if let Some(pts_sum) = try_product_to_sum(arena, core, var)? {
-        if let Some(res) = recurse(arena, pts_sum, var, depth + 1, budget, seen, steps)? {
+    if let Some(pts_sum) = try_product_to_sum(arena, core, var)?
+        && let Some(res) = recurse(arena, pts_sum, var, depth + 1, budget, seen, steps)? {
             return Ok(Some(arena.mul(c, res)?));
         }
-    }
 
     // 4. Hyperbolic rewrite to `exp(u)` -> rational in `t = exp(u)`!
     if let Some(u_arg) = detect_single_hyp_arg(arena, core, var)?
@@ -683,9 +682,10 @@ fn detect_single_hyp_arg(
             continue;
         }
         match *arena.node(id) {
-            ExprNode::UnaryFn { op, arg }
-                if matches!(op, UnaryOp::Sinh | UnaryOp::Cosh | UnaryOp::Tanh) =>
-            {
+            ExprNode::UnaryFn {
+                op: UnaryOp::Sinh | UnaryOp::Cosh | UnaryOp::Tanh,
+                arg,
+            } => {
                 if !depends_on(arena, arg, var) {
                     continue;
                 }
@@ -761,9 +761,10 @@ fn detect_single_trig_arg(
             continue;
         }
         match *arena.node(id) {
-            ExprNode::UnaryFn { op, arg }
-                if matches!(op, UnaryOp::Sin | UnaryOp::Cos | UnaryOp::Tan) =>
-            {
+            ExprNode::UnaryFn {
+                op: UnaryOp::Sin | UnaryOp::Cos | UnaryOp::Tan,
+                arg,
+            } => {
                 if !depends_on(arena, arg, var) {
                     continue;
                 }
@@ -880,7 +881,7 @@ pub fn try_quadratic_radical(
         let t1 = arena.mul_many(&[half, u, s_orig])?;
         let t2 = arena.mul_many(&[half, sqrt_na, r2, asin_e])?;
         let sum = arena.add(t1, t2)?;
-        return Ok(Some(arena.mul(c, sum)?));
+        Ok(Some(arena.mul(c, sum)?))
     } else {
         let sqrt_a = make_sqrt(arena, qa)?;
         let u2 = arena.pow(u, two)?;
@@ -891,7 +892,7 @@ pub fn try_quadratic_radical(
         let t1 = arena.mul_many(&[half, u, s_orig])?;
         let t2 = arena.mul_many(&[half, sqrt_a, k, lg])?;
         let sum = arena.add(t1, t2)?;
-        return Ok(Some(arena.mul(c, sum)?));
+        Ok(Some(arena.mul(c, sum)?))
     }
 }
 
@@ -916,6 +917,7 @@ fn simplify_rad_const(arena: &mut Arena, expr: ExprId) -> Result<ExprId, Integra
 /// - Tabular IBP for `P(x) * sin/cos/sinh/cosh(a*x + b)`
 /// - Cyclic IBP for `P(x) * exp(a*x + b) * sin/cos(c*x + d)`
 /// - LIATE IBP for `P(x) * {log(Q(x)), atan(a*x+b), asin(a*x+b), acos(a*x+b)}`
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn try_ibp(
     arena: &mut Arena,
     expr: ExprId,
@@ -957,11 +959,9 @@ pub fn try_ibp(
         && let Some((w, _)) = extract_linear(arena, trig_arg, var)?
         && let Some(p_c) = try_expr_poly_in_var(arena, poly_e, var)?
         && p_c.len() <= 10
-    {
-        if let Some(res) = integrate_poly_exp_trig(arena, &p_c, exp_arg, a, trig_op, trig_arg, w, var)? {
+        && let Some(res) = integrate_poly_exp_trig(arena, &p_c, exp_arg, a, trig_op, trig_arg, w, var)? {
             return Ok(Some(arena.mul(c, res)?));
         }
-    }
 
     // 2. Tabular IBP: `P(x) * {sin, cos, sinh, cosh}(a*x + b)`
     if pts.len() == 2 {
@@ -1136,6 +1136,7 @@ fn extract_poly_exp_trig(
 
 /// Exact recurrence for `∫ P(x) * exp(exp_arg) * {sin, cos}(trig_arg) dx`:
 /// solves `(A' + a*A - w*B) = P` and `(B' + a*B + w*A) = 0` (for sin) top-down!
+#[allow(clippy::too_many_arguments)]
 fn integrate_poly_exp_trig(
     arena: &mut Arena,
     p_c: &[ExprId],

@@ -172,7 +172,7 @@ fn integer_cbrt_exact(u: UBig) -> Option<UBig> {
         return Some(u);
     }
     let mut lo = UBig::ONE;
-    let mut hi = UBig::ONE << ((u.bit_len() + 2) / 3 + 1);
+    let mut hi = UBig::ONE << (u.bit_len().div_ceil(3) + 1);
     while lo <= hi {
         let mid = (&lo + &hi) >> 1;
         let m3 = &mid * &mid * &mid;

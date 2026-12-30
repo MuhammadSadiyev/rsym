@@ -46,7 +46,7 @@ pub fn checkodesol(
     check_expr_zero(arena, sub_ode, var)
 }
 
-fn check_expr_zero(arena: &mut Arena, expr: ExprId, var: ExprId) -> Result<bool, OdeError> {
+pub(crate) fn check_expr_zero(arena: &mut Arena, expr: ExprId, var: ExprId) -> Result<bool, OdeError> {
     if is_zero_strong(arena, expr)? {
         return Ok(true);
     }

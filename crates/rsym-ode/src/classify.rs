@@ -101,7 +101,7 @@ pub fn lower_ode_derivs(
                 let slice = arena.expr_args(args);
                 if slice.len() >= 2 && slice[0] == func && slice[1..].iter().all(|&v| v == var) {
                     max_order = max_order.max(slice.len() - 1);
-                } else if slice.iter().any(|&a| a == func) {
+                } else if slice.contains(&func) {
                     return Err(OdeError::NotImplemented(
                         "partial or mixed derivatives are not supported in dsolve".into(),
                     ));

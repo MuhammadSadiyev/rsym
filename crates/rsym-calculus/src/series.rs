@@ -492,9 +492,9 @@ impl FormalSeries {
         let m = if f.exact { rel_len.max(1) } else { f.coeffs.len() };
         let zero = arena.intern_int(0)?;
         let mut u = vec![zero; m];
-        for i in 1..f.coeffs.len().min(m) {
-            if !num::is_any_zero(arena, f.coeffs[i]) {
-                u[i] = fast_mul(arena, f.coeffs[i], inv_lead)?;
+        for (slot, &fc) in u.iter_mut().zip(f.coeffs.iter()).take(m).skip(1) {
+            if !num::is_any_zero(arena, fc) {
+                *slot = fast_mul(arena, fc, inv_lead)?;
             }
         }
 
@@ -619,9 +619,9 @@ impl FormalSeries {
         let inv_lead = fast_div(arena, one, lead)?;
         let zero = arena.intern_int(0)?;
         let mut u = vec![zero; m];
-        for i in 1..f.coeffs.len().min(m) {
-            if !num::is_any_zero(arena, f.coeffs[i]) {
-                u[i] = fast_mul(arena, f.coeffs[i], inv_lead)?;
+        for (slot, &fc) in u.iter_mut().zip(f.coeffs.iter()).take(m).skip(1) {
+            if !num::is_any_zero(arena, fc) {
+                *slot = fast_mul(arena, fc, inv_lead)?;
             }
         }
         let one = arena.intern_int(1)?;
@@ -823,9 +823,9 @@ impl FormalSeries {
         let inv_lead = fast_div(arena, one, lead)?;
         let zero = arena.intern_int(0)?;
         let mut u = vec![zero; m];
-        for i in 1..f.coeffs.len().min(m) {
-            if !num::is_any_zero(arena, f.coeffs[i]) {
-                u[i] = fast_mul(arena, f.coeffs[i], inv_lead)?;
+        for (slot, &fc) in u.iter_mut().zip(f.coeffs.iter()).take(m).skip(1) {
+            if !num::is_any_zero(arena, fc) {
+                *slot = fast_mul(arena, fc, inv_lead)?;
             }
         }
         let mut q = vec![zero; m];

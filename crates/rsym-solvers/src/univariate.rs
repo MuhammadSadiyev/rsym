@@ -98,10 +98,10 @@ pub fn satisfies_equation(
     {
         return true;
     }
-    if free_symbols(arena, sub).is_empty() {
-        if let Some(z) = eval_complex_f64(arena, sub, &FxHashMap::default()) {
-            return c_abs(z) < 1e-9;
-        }
+    if free_symbols(arena, sub).is_empty()
+        && let Some(z) = eval_complex_f64(arena, sub, &FxHashMap::default())
+    {
+        return c_abs(z) < 1e-9;
     }
     false
 }

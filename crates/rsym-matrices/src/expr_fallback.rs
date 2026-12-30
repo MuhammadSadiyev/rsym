@@ -563,8 +563,8 @@ pub fn expr_charpoly(
                     for i in 0..m {
                         let row_idx = k + 1 + i;
                         let mut acc_terms = Vec::with_capacity(m);
-                        for j in 0..m {
-                            let prod = arena.mul(mat.data[row_idx * n + (k + 1 + j)], w[j])?;
+                        for (j, &wj) in w.iter().enumerate() {
+                            let prod = arena.mul(mat.data[row_idx * n + (k + 1 + j)], wj)?;
                             if !num::is_exact_zero(arena, prod) {
                                 acc_terms.push(prod);
                             }

@@ -253,10 +253,8 @@ impl Arena {
                     let base_r = self.is_real(p.base);
                     let exp_i = self.is_integer(p.exp);
                     let exp_r = self.is_real(p.exp);
-                    let fac_r = if base_r == TriBool::True && exp_i == TriBool::True {
-                        TriBool::True
-                    } else if self.is_nonnegative(p.base) == TriBool::True
-                        && exp_r == TriBool::True
+                    let fac_r = if (base_r == TriBool::True && exp_i == TriBool::True)
+                        || (self.is_nonnegative(p.base) == TriBool::True && exp_r == TriBool::True)
                     {
                         TriBool::True
                     } else {
@@ -270,10 +268,9 @@ impl Arena {
                 acc
             }
             ExprNode::Pow { base, exp } => {
-                if self.is_real(base) == TriBool::True && self.is_integer(exp) == TriBool::True {
-                    TriBool::True
-                } else if self.is_nonnegative(base) == TriBool::True
-                    && self.is_real(exp) == TriBool::True
+                if (self.is_real(base) == TriBool::True && self.is_integer(exp) == TriBool::True)
+                    || (self.is_nonnegative(base) == TriBool::True
+                        && self.is_real(exp) == TriBool::True)
                 {
                     TriBool::True
                 } else {
@@ -351,8 +348,6 @@ impl Arena {
                     } else if num::is_negative_num(self, t.coeff) {
                         if self.is_negative(t.term) == TriBool::True {
                             has_pos = true;
-                        } else if self.is_nonnegative(t.term) == TriBool::True {
-                            return TriBool::Unknown;
                         } else {
                             return TriBool::Unknown;
                         }
@@ -379,13 +374,14 @@ impl Arena {
                     if base_p == TriBool::True && self.is_real(p.exp) == TriBool::True {
                         continue;
                     }
-                    if base_n == TriBool::True && self.is_integer(p.exp) == TriBool::True {
-                        if let Some(k) = num::as_i64(self, p.exp) {
-                            if (k & 1) != 0 {
-                                neg_count += 1;
-                            }
-                            continue;
+                    if base_n == TriBool::True
+                        && self.is_integer(p.exp) == TriBool::True
+                        && let Some(k) = num::as_i64(self, p.exp)
+                    {
+                        if (k & 1) != 0 {
+                            neg_count += 1;
                         }
+                        continue;
                     }
                     return TriBool::Unknown;
                 }

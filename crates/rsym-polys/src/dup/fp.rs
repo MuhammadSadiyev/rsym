@@ -312,7 +312,7 @@ impl DupFp {
         if p < (1u64 << 31) && na.min(nb) < 1_000_000 {
             let mut acc = vec![0u128; na + nb - 1];
             for i in 0..na {
-                let ai = self.coeffs[i] as u64;
+                let ai = self.coeffs[i];
                 if ai == 0 {
                     continue;
                 }

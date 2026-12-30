@@ -92,7 +92,7 @@ pub fn ubig_isqrt_ceil(n: &UBig) -> UBig {
     if n <= &UBig::ONE {
         return n.clone();
     }
-    let mut x = UBig::ONE << ((n.bit_len() + 1) / 2);
+    let mut x = UBig::ONE << n.bit_len().div_ceil(2);
     loop {
         let next = (&x + n / &x) >> 1;
         if next >= x {

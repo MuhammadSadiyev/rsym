@@ -1,0 +1,17 @@
+[package]
+name = "rsym"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unified Rust facade for the rsym high-performance arena-backed symbolic math engine"
+
+[dependencies]
+rsym-core = { path = "../rsym-core" }
+rsym-polys = { path = "../rsym-polys" }
+rsym-matrices = { path = "../rsym-matrices" }
+rsym-calculus = { path = "../rsym-calculus" }
+rsym-simplify = { path = "../rsym-simplify" }
+rsym-solvers = { path = "../rsym-solvers" }
+rsym-integrate = { path = "../rsym-integrate" }
+rsym-ode = { path = "../rsym-ode" }

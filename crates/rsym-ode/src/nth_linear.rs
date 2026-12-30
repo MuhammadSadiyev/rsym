@@ -691,6 +691,7 @@ fn classify_uc_forcing(
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn split_cos_sin_polys(
     arena: &mut Arena,
     expr: ExprId,

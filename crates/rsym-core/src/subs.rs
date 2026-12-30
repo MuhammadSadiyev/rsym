@@ -132,9 +132,9 @@ impl Arena {
                             let (f, u) = (slice[0], slice[1]);
                             let nf = self.xreplace(f, map)?;
                             let nu = map.get(&u).copied().unwrap_or(u);
-                            let rebuilt = if !matches!(self.node(nu), ExprNode::Symbol(_)) {
-                                id
-                            } else if nf == f && nu == u {
+                            let rebuilt = if !matches!(self.node(nu), ExprNode::Symbol(_))
+                                || (nf == f && nu == u)
+                            {
                                 id
                             } else {
                                 self.integral(nf, nu, None)?

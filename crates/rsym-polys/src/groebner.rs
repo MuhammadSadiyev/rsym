@@ -7,7 +7,7 @@
 //! - Ascending-order `GeobucketZZ` / `GeobucketQQ` accumulator for fast normal-form reduction.
 //! - Full Gebauer–Möller `UPDATE` criteria (M, F, E/Product, B/Chain) + Sugar pair selection.
 //! - Final minimalization and full tail autoreduction returning the unique monic `QQ` basis.
-//! - Configurable DoS budget (`max_steps`, `max_basis`) returning `PolyError::BudgetExceeded`.
+//! - Configurable DoS budget (`max_steps`, `max_basis`, `max_coeff_bits`) returning `PolyError::BudgetExceeded`.
 
 use std::cmp::Ordering;
 
@@ -29,12 +29,14 @@ use crate::poly_zz::PolyZZ;
 
 pub const DEFAULT_GROEBNER_MAX_STEPS: usize = 50_000;
 pub const DEFAULT_GROEBNER_MAX_BASIS: usize = 2_000;
+pub const DEFAULT_GROEBNER_MAX_COEFF_BITS: usize = 65_536;
 
 /// Configuration bounds for Buchberger Gröbner basis computation.
 #[derive(Copy, Clone, Debug)]
 pub struct GroebnerConfig {
     pub max_steps: usize,
     pub max_basis: usize,
+    pub max_coeff_bits: usize,
 }
 
 impl Default for GroebnerConfig {
@@ -42,6 +44,7 @@ impl Default for GroebnerConfig {
         Self {
             max_steps: DEFAULT_GROEBNER_MAX_STEPS,
             max_basis: DEFAULT_GROEBNER_MAX_BASIS,
+            max_coeff_bits: DEFAULT_GROEBNER_MAX_COEFF_BITS,
         }
     }
 }
@@ -123,6 +126,14 @@ impl FastInt {
         match self {
             FastInt::Small(v) => *v < 0,
             FastInt::Big(b) => **b < IBig::ZERO,
+        }
+    }
+
+    #[inline]
+    fn bit_len(&self) -> usize {
+        match self {
+            FastInt::Small(v) => 64 - ((*v as i128).unsigned_abs().leading_zeros().saturating_sub(64) as usize),
+            FastInt::Big(b) => b.bit_len(),
         }
     }
 
@@ -883,6 +894,26 @@ impl<M: GbMonom> GeobucketZZ<M> {
     }
 }
 
+#[inline]
+fn check_coeff_bits(c: &FastInt, max_bits: usize) -> Result<(), GbInternalError> {
+    if c.bit_len() > max_bits {
+        return Err(GbInternalError::Fatal(PolyError::BudgetExceeded {
+            limit: max_bits,
+        }));
+    }
+    Ok(())
+}
+
+#[inline]
+fn check_rbig_bits(r: &RBig, max_bits: usize) -> Result<(), GbInternalError> {
+    if r.numerator().bit_len() > max_bits || r.denominator().bit_len() > max_bits {
+        return Err(GbInternalError::Fatal(PolyError::BudgetExceeded {
+            limit: max_bits,
+        }));
+    }
+    Ok(())
+}
+
 /// **Head-only** integer reduction modulo `basis[active]`: avoids tail `alpha`-scaling swell
 /// during the primitive `ZZ` Buchberger loop. Full tail autoreduction runs once in monic `QQ`.
 #[allow(clippy::too_many_arguments)]
@@ -895,10 +926,12 @@ fn reduce_head_zz<M: GbMonom>(
     ctx: GbCtx,
     remaining_steps: &mut usize,
     limit: usize,
+    max_coeff_bits: usize,
 ) -> Result<Option<GbPoly<M>>, GbInternalError> {
     let mut non_unit_scales = 0u32;
 
     while let Some((m, a)) = gb.pop_leading_term(ctx) {
+        check_coeff_bits(&a, max_coeff_bits)?;
         // Prefer smallest `lc_tier` (unit lc first!), then shortest polynomial.
         let mut best_k: Option<(usize, (usize, usize))> = None;
         for &k in active {
@@ -945,6 +978,9 @@ fn reduce_head_zz<M: GbMonom>(
             let terms = gb.drain_into_sorted((m, a), ctx);
             let mut out = GbPoly { terms };
             out.normalize_primitive();
+            for (_, c) in &out.terms {
+                check_coeff_bits(c, max_coeff_bits)?;
+            }
             return Ok(Some(out));
         }
     }
@@ -1045,6 +1081,9 @@ fn groebner_impl<M: GbMonom>(
     let mut inputs: Vec<GbPoly<M>> = Vec::with_capacity(polys.len());
     for p in polys {
         if let Some(gp) = GbPoly::from_poly_qq(p, ctx)? {
+            for (_, c) in &gp.terms {
+                check_coeff_bits(c, config.max_coeff_bits)?;
+            }
             inputs.push(gp);
         }
     }
@@ -1083,6 +1122,7 @@ fn groebner_impl<M: GbMonom>(
             ctx,
             &mut remaining_steps,
             config.max_steps,
+            config.max_coeff_bits,
         )? {
             if h.lm().is_one(ctx) {
                 return Ok(vec![PolyQQ::one(ctx.nvars, ctx.order)]);
@@ -1091,6 +1131,9 @@ fn groebner_impl<M: GbMonom>(
                 return Err(GbInternalError::Fatal(PolyError::BudgetExceeded {
                     limit: config.max_basis,
                 }));
+            }
+            for (_, c) in &h.terms {
+                check_coeff_bits(c, config.max_coeff_bits)?;
             }
             let t = basis.len();
             basis.push(h);
@@ -1148,6 +1191,7 @@ fn groebner_impl<M: GbMonom>(
             ctx,
             &mut remaining_steps,
             config.max_steps,
+            config.max_coeff_bits,
         )? {
             if h.lm().is_one(ctx) {
                 return Ok(vec![PolyQQ::one(ctx.nvars, ctx.order)]);
@@ -1156,6 +1200,9 @@ fn groebner_impl<M: GbMonom>(
                 return Err(GbInternalError::Fatal(PolyError::BudgetExceeded {
                     limit: config.max_basis,
                 }));
+            }
+            for (_, c) in &h.terms {
+                check_coeff_bits(c, config.max_coeff_bits)?;
             }
             let t = basis.len();
             basis.push(h);
@@ -1202,6 +1249,7 @@ fn groebner_impl<M: GbMonom>(
         rem_qq.clear();
 
         while let Some((m, c)) = gb_qq.pop_leading_term(ctx) {
+            check_rbig_bits(&c, config.max_coeff_bits)?;
             let mut reduced = false;
             for (j, gj) in minimal_qq.iter().enumerate() {
                 if j == idx {
@@ -1227,6 +1275,11 @@ fn groebner_impl<M: GbMonom>(
 
     // Canonical order: descending LM (matches SymPy 1.14 `sp.groebner`).
     minimal_qq.sort_by(|a, b| b.last().unwrap().0.cmp_order(&a.last().unwrap().0, ctx));
+    for poly in &minimal_qq {
+        for (_, r) in poly {
+            check_rbig_bits(r, config.max_coeff_bits)?;
+        }
+    }
     Ok(minimal_qq
         .into_iter()
         .map(|terms| asc_to_poly_qq(terms, ctx))
@@ -1705,10 +1758,38 @@ mod tests {
             GroebnerConfig {
                 max_steps: 2,
                 max_basis: 100,
+                max_coeff_bits: DEFAULT_GROEBNER_MAX_COEFF_BITS,
             },
         )
         .unwrap_err();
         assert!(matches!(err, PolyError::BudgetExceeded { limit: 2 }));
+    }
+
+    #[test]
+    fn groebner_coeff_bits_budget() {
+        // Katsura-4 produces coefficients well over 8 bits during reduction/interreduction.
+        let ord = MonomialOrder::Grevlex;
+        let v: Vec<PolyQQ> = (0..4)
+            .map(|i| PolyQQ::from_zz(PolyZZ::from_var(4, ord, i)))
+            .collect();
+        let one = PolyQQ::one(4, ord);
+        let two = PolyQQ::from_zz(PolyZZ::from_i64(4, ord, 2));
+        let k4 = vec![
+            v[0].add(&two.mul(&v[1])).add(&two.mul(&v[2])).add(&two.mul(&v[3])).sub(&one),
+            v[0].pow(2).add(&two.mul(&v[1].pow(2))).add(&two.mul(&v[2].pow(2))).add(&two.mul(&v[3].pow(2))).sub(&v[0]),
+            two.mul(&v[0]).mul(&v[1]).add(&two.mul(&v[1]).mul(&v[2])).add(&two.mul(&v[2]).mul(&v[3])).sub(&v[1]),
+            v[1].pow(2).add(&two.mul(&v[0]).mul(&v[2])).add(&two.mul(&v[1]).mul(&v[3])).sub(&v[2]),
+        ];
+        let err = groebner_basis(
+            &k4,
+            GroebnerConfig {
+                max_steps: 10_000,
+                max_basis: 1_000,
+                max_coeff_bits: 8,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, PolyError::BudgetExceeded { limit: 8 }));
     }
 
     #[test]

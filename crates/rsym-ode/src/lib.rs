@@ -173,4 +173,63 @@ mod tests {
         let (l, r) = dsolve(&mut arena, ce, Some(yx), None).unwrap();
         assert!(checkodesol(&mut arena, ce, l, r, yx, x).unwrap());
     }
+
+    #[test]
+    fn ics_nonlinear_implicit_and_singular_points() {
+        let mut arena = Arena::new();
+        let x = arena
+            .intern_symbol("x", AssumptionBits::default_symbol())
+            .unwrap();
+        let fid = arena.intern_func_name("y").unwrap();
+        let yx = arena.apply_user_fn(fid, &[x]).unwrap();
+        let yp = arena.derivative(yx, &[x]).unwrap();
+        let ypp = arena.derivative(yx, &[x, x]).unwrap();
+        let zero = arena.intern_int(0).unwrap();
+        let one = arena.intern_int(1).unwrap();
+        let two = arena.intern_int(2).unwrap();
+        let y0 = arena.apply_user_fn(fid, &[zero]).unwrap();
+        let y1 = arena.apply_user_fn(fid, &[one]).unwrap();
+        let yp0 = arena.subs_node(yp, x, zero).unwrap();
+
+        // 1. Nonlinear separable + IC: y' = x*y^2, y(0) = 1
+        let y2 = arena.pow(yx, two).unwrap();
+        let xy2 = arena.mul(x, y2).unwrap();
+        let ode_sep = arena.sub(yp, xy2).unwrap();
+        let (l, r) = dsolve(&mut arena, ode_sep, Some(yx), Some(&[(y0, one)])).unwrap();
+        assert!(checkodesol(&mut arena, ode_sep, l, r, yx, x).unwrap());
+        let val0 = arena.subs(r, &[(x, zero)], false).unwrap();
+        assert_eq!(val0, one);
+
+        // 2. Implicit exact ODE + IC: (2xy + 1) + (x^2 + 2y)y' = 0, y(1) = 2
+        let two_xy = arena.mul_many(&[two, x, yx]).unwrap();
+        let m = arena.add(two_xy, one).unwrap();
+        let x2 = arena.pow(x, two).unwrap();
+        let two_y = arena.mul(two, yx).unwrap();
+        let n = arena.add(x2, two_y).unwrap();
+        let n_yp = arena.mul(n, yp).unwrap();
+        let ode_ex = arena.add(m, n_yp).unwrap();
+        let (l, r) = dsolve(&mut arena, ode_ex, Some(yx), Some(&[(y1, two)])).unwrap();
+        assert!(checkodesol(&mut arena, ode_ex, l, r, yx, x).unwrap());
+        assert_eq!(r, arena.intern_int(7).unwrap());
+
+        // 3. Singular pole IC: x*y' + y = 0, y(0) = 1 -> MUST error (never y=0!)
+        let x_yp = arena.mul(x, yp).unwrap();
+        let ode_sing = arena.add(x_yp, yx).unwrap();
+        assert!(dsolve(&mut arena, ode_sing, Some(yx), Some(&[(y0, one)])).is_err());
+
+        // 4. Cauchy-Euler at singular x=0: compatible succeeds, incompatible/log fail
+        let t1 = arena.mul(x2, ypp).unwrap();
+        let t2 = arena.mul_many(&[two, x, yp]).unwrap();
+        let t3 = arena.mul(two, yx).unwrap();
+        let ce_hom = arena.sub(t1, t2).unwrap();
+        let ce_hom = arena.add(ce_hom, t3).unwrap();
+        let (l, r) = dsolve(&mut arena, ce_hom, Some(yx), Some(&[(y0, zero), (yp0, one)])).unwrap();
+        assert!(checkodesol(&mut arena, ce_hom, l, r, yx, x).unwrap());
+        assert!(dsolve(&mut arena, ce_hom, Some(yx), Some(&[(y0, one), (yp0, zero)])).is_err());
+
+        let x_yp_log = arena.mul(x, yp).unwrap();
+        let ce_log = arena.sub(t1, x_yp_log).unwrap();
+        let ce_log = arena.add(ce_log, yx).unwrap();
+        assert!(dsolve(&mut arena, ce_log, Some(yx), Some(&[(y0, one), (yp0, zero)])).is_err());
+    }
 }

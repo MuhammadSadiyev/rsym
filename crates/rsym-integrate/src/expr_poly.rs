@@ -172,7 +172,7 @@ pub fn try_expr_poly_in_var(
                 let Some(e) = num::as_i64(arena, exp) else {
                     return Ok(None);
                 };
-                if e < 0 || e > 256 {
+                if !(0..=256).contains(&e) {
                     return Ok(None);
                 }
                 add_term(arena, e as usize, one)?;
@@ -189,7 +189,7 @@ pub fn try_expr_poly_in_var(
                         let Some(e) = num::as_i64(arena, p.exp) else {
                             return Ok(None);
                         };
-                        if e < 0 || e > 256 {
+                        if !(0..=256).contains(&e) {
                             return Ok(None);
                         }
                         deg += e as usize;
@@ -393,6 +393,7 @@ pub fn poly_scale(
 
 /// Extended Euclidean algorithm over `ExprId` univariate polynomials: returns `(g, s, t)`
 /// with `g` monic (when non-zero) and `s*a + t*b = g`.
+#[allow(clippy::type_complexity)]
 pub fn poly_xgcd(
     arena: &mut Arena,
     a: &[ExprId],

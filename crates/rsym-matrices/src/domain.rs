@@ -87,9 +87,7 @@ pub fn collect_domain_gens(arena: &mut Arena, exprs: &[ExprId]) -> Option<Vec<Ex
                 }
                 stack.push(coeff);
                 for p in arena.pow_terms(comm) {
-                    let Some(e) = num::as_i64(arena, p.exp) else {
-                        return None;
-                    };
+                    let e = num::as_i64(arena, p.exp)?;
                     if e < 0 {
                         return None;
                     }
@@ -97,9 +95,7 @@ pub fn collect_domain_gens(arena: &mut Arena, exprs: &[ExprId]) -> Option<Vec<Ex
                 }
             }
             ExprNode::Pow { base, exp } => {
-                let Some(e) = num::as_i64(arena, exp) else {
-                    return None;
-                };
+                let e = num::as_i64(arena, exp)?;
                 if e < 0 {
                     return None;
                 }

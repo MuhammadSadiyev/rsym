@@ -182,6 +182,48 @@ def test_cauchy_euler_and_ics_bvp():
     assert rsym.checkodesol(ym.diff(xm) - ym, sol_m, ym) is True
 
 
+def test_ics_nonlinear_implicit_and_singular_points():
+    ctx = rsym.Context()
+    x = ctx.symbol("x")
+    y_fn = ctx.Function("y")
+    y = y_fn(x)
+    yp = y.diff(x)
+    y2 = y.diff(x, 2)
+    sx = sp.Symbol("x")
+
+    # 1. Nonlinear separable + IC: y' = x*y^2, y(0) = 1
+    ode_sep = yp - x * y**2
+    sol_sep = ctx.dsolve(ode_sep, y, ics={y_fn(0): 1})
+    _assert_ode_verified(ctx, ode_sep, sol_sep, y, 0, "nonlin sep y'=x*y^2, y(0)=1")
+    assert sp.simplify(sol_sep.rhs.to_sympy().subs(sx, 0) - 1) == 0
+
+    # 2. Implicit exact ODE + IC: (2xy + 1) + (x^2 + 2y)y' = 0, y(1) = 2
+    ode_ex = (2 * x * y + 1) + (x**2 + 2 * y) * yp
+    sol_ex = ctx.dsolve(ode_ex, y, ics={y_fn(1): 2})
+    _assert_ode_verified(ctx, ode_ex, sol_ex, y, 0, "exact + y(1)=2")
+    assert sol_ex.rhs.to_sympy() == 7
+
+    # 3. Singular pole IC: x*y' + y = 0, y(0) = 1 -> MUST raise ValueError (never bogus y=0!)
+    ode_sing = x * yp + y
+    with pytest.raises(ValueError):
+        ctx.dsolve(ode_sing, y, ics={y_fn(0): 1})
+
+    # 4. Cauchy-Euler at singular x = 0
+    ce_hom = x**2 * y2 - 2 * x * yp + 2 * y
+    # Compatible IC: y(x) = x*(C1*x + 1) satisfies y(0)=0, y'(0)=1 for all C1
+    sol_ce = ctx.dsolve(ce_hom, y, ics={y_fn(0): 0, yp.subs(x, 0): 1})
+    _assert_ode_verified(ctx, ce_hom, sol_ce, y, 1, "CE singular compatible x=0")
+    assert sp.simplify(sol_ce.rhs.to_sympy().subs(sx, 0)) == 0
+    assert sp.simplify(sp.diff(sol_ce.rhs.to_sympy(), sx).subs(sx, 0) - 1) == 0
+    # Incompatible IC: must raise ValueError
+    with pytest.raises(ValueError):
+        ctx.dsolve(ce_hom, y, ics={y_fn(0): 1, yp.subs(x, 0): 0})
+    # Logarithmic singular IC: must raise ValueError
+    ce_log = x**2 * y2 - x * yp + y
+    with pytest.raises(ValueError):
+        ctx.dsolve(ce_log, y, ics={y_fn(0): 1, yp.subs(x, 0): 0})
+
+
 @settings(max_examples=_FUZZ_4C, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(
     kind=st.sampled_from(["lin1", "sep1", "bernoulli1", "cc2", "ce2"]),

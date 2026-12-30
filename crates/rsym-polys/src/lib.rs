@@ -6,6 +6,7 @@
 //! - `PolyQQ`: common-denominator `PolyZZ / UBig` reusing `PolyZZ::mul`/`pow`.
 //! - `NcPoly`: flat-buffer non-commutative polynomial ring with binary exponentiation.
 //! - `expand`: full symbolic expansion returning canonical `rsym-core::ExprId` (zero double-`Mul`).
+//!
 //! (`poly_gcd` is intentionally deferred past Week 4.)
 
 pub mod bridge;
@@ -24,8 +25,8 @@ pub use dup::{DupFp, DupQQ, DupZZ};
 pub use error::PolyError;
 pub use expand::expand;
 pub use groebner::{
-    DEFAULT_GROEBNER_MAX_BASIS, DEFAULT_GROEBNER_MAX_STEPS, GroebnerConfig, expr_groebner,
-    expr_reduced, groebner_basis, poly_reduced,
+    DEFAULT_GROEBNER_MAX_BASIS, DEFAULT_GROEBNER_MAX_COEFF_BITS, DEFAULT_GROEBNER_MAX_STEPS,
+    GroebnerConfig, expr_groebner, expr_reduced, groebner_basis, poly_reduced,
 };
 pub use monomial::{MonomialOrder, MonomialStorage, PackingKind};
 pub use multi::{

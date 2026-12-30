@@ -579,7 +579,7 @@ impl Arena {
             // (e.g. `zoo + I`, `zoo + sqrt(2)`, `zoo + I**(-1/2)` -> `zoo`).
             if inf_state == InfState::Zoo {
                 let mut to_remove = Vec::new();
-                for (&u, _) in &term_map {
+                for &u in term_map.keys() {
                     if !self.has_symbol_or_nonfinite(u) {
                         to_remove.push(u);
                     }
@@ -645,6 +645,7 @@ impl Arena {
     }
 
     /// Parses a univariate `O(base**n)` or `O(base**n, (var, point))` into `(base, var, point, exp_num, exp_den)`.
+    #[allow(clippy::type_complexity)]
     fn parse_order_spec(
         &self,
         id: ExprId,
@@ -700,6 +701,7 @@ impl Arena {
         let one = self.intern_int(1)?;
         let zero = self.intern_int(0)?;
         // Deduplicate & merge `Order` terms by `(base, var, point)` keeping the minimum exponent.
+        #[allow(clippy::type_complexity)]
         let mut merged_orders: Vec<(ExprId, Option<ExprId>, Option<ExprId>, i128, u128, ExprId)> =
             Vec::new();
         let mut other_orders: Vec<ExprId> = Vec::new();

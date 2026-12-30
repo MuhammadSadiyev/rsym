@@ -208,11 +208,11 @@ impl DupZZ {
                 };
                 let inv_m = mod_inv(m_mod_p, p);
                 let m_ib = IBig::from(modulus.clone());
-                for i in 0..=cur_deg {
-                    let hi_mod_p = ibig_mod_u64(&h_coeffs[i], p);
+                for (i, hc) in h_coeffs.iter_mut().enumerate().take(cur_deg + 1) {
+                    let hi_mod_p = ibig_mod_u64(hc, p);
                     let delta = mod_mul(mod_sub(gp.coeffs[i], hi_mod_p, p), inv_m, p);
                     if delta != 0 {
-                        h_coeffs[i] += &m_ib * IBig::from(delta);
+                        *hc += &m_ib * IBig::from(delta);
                     }
                 }
                 modulus *= UBig::from(p);

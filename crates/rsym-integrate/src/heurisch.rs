@@ -144,7 +144,7 @@ pub fn try_heurisch(
             } => 1,
             _ => 2,
         };
-        let bound = dp.saturating_sub(dq).max(0) + dv + extra;
+        let bound = dp.saturating_sub(dq) + dv + extra;
         deg_bounds.push(bound.min(4));
     }
 

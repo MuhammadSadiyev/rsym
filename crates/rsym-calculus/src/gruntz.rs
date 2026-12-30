@@ -90,11 +90,9 @@ fn gruntz_log(arena: &mut Arena, arg: ExprId) -> Result<ExprId, CalculusError> {
             op: UnaryOp::Exp,
             arg: inner,
         } => return Ok(inner),
-        ExprNode::Pow { base, exp } => {
-            if arena.is_positive(base) == TriBool::True {
-                let lb = gruntz_log(arena, base)?;
-                return Ok(arena.mul(exp, lb)?);
-            }
+        ExprNode::Pow { base, exp } if arena.is_positive(base) == TriBool::True => {
+            let lb = gruntz_log(arena, base)?;
+            return Ok(arena.mul(exp, lb)?);
         }
         _ => {}
     }
@@ -651,7 +649,7 @@ fn try_oscillating_limit(
             if !arena.meta(rest_lim).has_nonfinite() {
                 return Ok(Some(arena.mul(rest_lim, bounds)?));
             }
-            return Ok(Some(bounds));
+            Ok(Some(bounds))
         }
         _ => Ok(None),
     }

@@ -77,7 +77,7 @@ pub fn is_prime_u64(n: u64) -> bool {
         if n == p {
             return true;
         }
-        if n % p == 0 {
+        if n.is_multiple_of(p) {
             return false;
         }
     }
@@ -116,7 +116,7 @@ pub fn next_prime_u64(n: u64) -> u64 {
     if n < 2 {
         return 2;
     }
-    let mut cand = if n % 2 == 0 { n + 1 } else { n + 2 };
+    let mut cand = if n.is_multiple_of(2) { n + 1 } else { n + 2 };
     while !is_prime_u64(cand) {
         cand += 2;
     }
@@ -131,7 +131,7 @@ pub fn prev_prime_u64(n: u64) -> Option<u64> {
     if n == 3 {
         return Some(2);
     }
-    let mut cand = if n % 2 == 0 { n - 1 } else { n - 2 };
+    let mut cand = if n.is_multiple_of(2) { n - 1 } else { n - 2 };
     while cand >= 3 {
         if is_prime_u64(cand) {
             return Some(cand);

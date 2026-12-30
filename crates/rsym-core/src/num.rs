@@ -430,7 +430,7 @@ fn extract_perfect_root_factor(mut n: u128, q: u32) -> (u128, u128) {
 
     while p <= max_trial && p.saturating_mul(p) <= n {
         let mut count = 0u32;
-        while n % p == 0 {
+        while n.is_multiple_of(p) {
             n /= p;
             count += 1;
         }

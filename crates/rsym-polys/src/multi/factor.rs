@@ -155,9 +155,9 @@ fn factor_sqf_prim_multi(
 /// Evaluates all variables except `main_var` at `vals[v]`, returning a dense `DupZZ`.
 fn eval_except_main(f: &PolyZZ, main_var: usize, vals: &[IBig]) -> DupZZ {
     let mut cur = f.clone();
-    for v in 0..f.nvars {
+    for (v, val) in vals.iter().enumerate().take(f.nvars) {
         if v != main_var {
-            cur = cur.eval_var_ibig(v, &vals[v]);
+            cur = cur.eval_var_ibig(v, val);
         }
     }
     cur.to_dup_zz(main_var)
@@ -165,9 +165,9 @@ fn eval_except_main(f: &PolyZZ, main_var: usize, vals: &[IBig]) -> DupZZ {
 
 fn shift_all_except_main(f: &PolyZZ, main_var: usize, vals: &[IBig], negate: bool) -> PolyZZ {
     let mut cur = f.clone();
-    for v in 0..f.nvars {
-        if v != main_var && vals[v] != IBig::ZERO {
-            let delta = if negate { -vals[v].clone() } else { vals[v].clone() };
+    for (v, val) in vals.iter().enumerate().take(f.nvars) {
+        if v != main_var && *val != IBig::ZERO {
+            let delta = if negate { -val.clone() } else { val.clone() };
             cur = cur.shift_var(v, &delta);
         }
     }
@@ -201,9 +201,7 @@ fn factor_projected_wang(
 
     for attempt in 0..128usize {
         if attempt == 0 {
-            for v in &mut eval_pt {
-                *v = IBig::ZERO;
-            }
+            eval_pt.fill(IBig::ZERO);
         } else if attempt <= 2 {
             let c = small_choices[attempt];
             for &v in &other_vars {
