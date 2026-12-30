@@ -18,7 +18,7 @@ from conftest import assert_numeric_eq, assert_symbolic_eq
 def test_struct_layout_locks():
     assert rsym.expr_node_size() == 24
     assert rsym.expr_meta_size() == 16
-    assert rsym.build_target() in ("msvc", "gnu", "gnullvm")
+    assert rsym.build_target() in ("msvc", "gnu", "gnullvm", "musl", "macos")
 
 
 def test_oracle_dependencies_ready():

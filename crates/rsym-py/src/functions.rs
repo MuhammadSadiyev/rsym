@@ -982,6 +982,10 @@ pub(crate) fn build_target() -> &'static str {
         "gnullvm"
     } else if cfg!(target_env = "gnu") {
         "gnu"
+    } else if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_os = "macos") {
+        "macos"
     } else {
         "other"
     }
